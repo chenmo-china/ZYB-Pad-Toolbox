@@ -6,16 +6,16 @@
 # ---------- 名字必须保留的入口 ----------
 
 # assets/xposed_init 里写死的就是这个类名，改了模块直接不加载
--keep class com.zyb.settingsenhance.HookEntry { *; }
+-keep class com.zyb.padtoolbox.HookEntry { *; }
 
 # 清单里声明的组件：系统按类名反射实例化，名字不能动。
 # 只保类名 + 无参构造，成员照常改名——不然设置页那几千行全都能直接读。
--keep class com.zyb.settingsenhance.MainActivity { <init>(); }
--keep class com.zyb.settingsenhance.PortraitActivity { <init>(); }
--keep class com.zyb.settingsenhance.ConfigProvider { <init>(); }
+-keep class com.zyb.padtoolbox.MainActivity { <init>(); }
+-keep class com.zyb.padtoolbox.PortraitActivity { <init>(); }
+-keep class com.zyb.padtoolbox.ConfigProvider { <init>(); }
 
 # HookEntry 里按字符串找这个方法（模块自检），方法名不能动
--keepclassmembers class com.zyb.settingsenhance.MainActivity {
+-keepclassmembers class com.zyb.padtoolbox.MainActivity {
     public boolean isModuleActive(...);
 }
 

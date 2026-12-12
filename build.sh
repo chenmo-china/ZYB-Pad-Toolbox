@@ -34,10 +34,10 @@ src = re.sub(r'android:versionName="[^"]*"', 'android:versionName="%s"' % versio
 os.makedirs('build', exist_ok=True)
 open('build/AndroidManifest.xml', 'w', encoding='utf-8').write(src)
 
-os.makedirs('build/gen/com/zyb/settingsenhance', exist_ok=True)
-with open('build/gen/com/zyb/settingsenhance/BuildInfo.java', 'w', encoding='utf-8') as f:
+os.makedirs('build/gen/com/zyb/padtoolbox', exist_ok=True)
+with open('build/gen/com/zyb/padtoolbox/BuildInfo.java', 'w', encoding='utf-8') as f:
     f.write('/* SPDX-License-Identifier: GPL-3.0-or-later */\n')
-    f.write('package com.zyb.settingsenhance;\n\n')
+    f.write('package com.zyb.padtoolbox;\n\n')
     f.write('/** 构建时自动生成，不要手改。 */\n')
     f.write('public final class BuildInfo {\n')
     f.write('    public static final int VERSION_CODE = %d;\n' % version_code)
