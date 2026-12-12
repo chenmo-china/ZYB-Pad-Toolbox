@@ -49,7 +49,7 @@ open('build/version.txt', 'w', encoding='utf-8').write(version_name)
 PY
 
 VER="$(cat build/version.txt)"
-echo "      artifact -> Tool-box-${VER}.apk"
+echo "      artifact -> Pad-Tool-Box-${VER}.apk"
 
 echo "[1/6] aapt2 compile"
 "$BT/aapt2.exe" compile --dir res -o build/flat/res.zip
@@ -112,7 +112,7 @@ fi
 echo -n "     cert sha256: "
 "$KEYTOOL" -list -v -keystore "$KS" -storepass android 2>/dev/null \
   | grep -m1 "SHA256:" | sed 's/.*SHA256: //'
-OUT_NAME="Tool-box-${VER}.apk"
+OUT_NAME="Pad-Tool-Box-${VER}.apk"
 rm -f "$OUT_NAME"
 # --min-sdk-version 24 让 apksigner 同时产出 v1 + v2，老安装器/文件管理器也能装
 "$JAVA" -jar "$BT/lib/apksigner.jar" sign --ks "$KS" \
@@ -123,8 +123,8 @@ rm -f "$OUT_NAME"
   --out "$OUT_NAME" build/aligned.apk
 "$JAVA" -jar "$BT/lib/apksigner.jar" verify --verbose "$OUT_NAME" | head -5
 
-# 目录里同时留一份固定名字的（Tool-box.apk），方便脚本/工具链直接引用
-rm -f Tool-box.apk.idsig "$OUT_NAME.idsig"
-cp -f "$OUT_NAME" Tool-box.apk
+# 目录里同时留一份固定名字的（Pad-Tool-Box.apk），方便脚本/工具链直接引用
+rm -f Pad-Tool-Box.apk.idsig "$OUT_NAME.idsig"
+cp -f "$OUT_NAME" Pad-Tool-Box.apk
 
 echo "OK -> $OUT_NAME"
