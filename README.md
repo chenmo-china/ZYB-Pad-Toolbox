@@ -1,8 +1,16 @@
-# 设置增强（SettingsEnhance）
+# 玩机工具箱 Pro（ZYB-Pad-Toolbox）
 
-LSPosed / Xposed 模块，作用于作业帮学习机上的 `com.android.settings` 4.0（Android 12，包名仍是 `com.android.settings`）。
+作业帮学习机（ZPD1201 / Android 12）的 LSPosed / Xposed 增强模块。
 
-**只改 UI**：所有改动都是重排/替换侧边栏条目、换原生页面与图标、改配色，不新增也不删除系统能力。
+> 包名保持 `com.zyb.settingsenhance` 不变 —— 改包名等于换一个 App，LSPosed 作用域要重配、
+> 已有开关全部丢失，还得卸载重装。桌面图标名是「玩机工具箱 Pro」，仓库名是 `ZYB-Pad-Toolbox`，
+> 三者指的是同一个东西。
+
+模块最初只改 `com.android.settings`（设置 4.0），后来扩展到桌面多任务、快捷设置面板，
+所以名字里的「设置」已经不够用了。
+
+**只改 UI**：所有改动都是重排/替换侧边栏条目、换原生页面与图标、改配色、调多任务布局，
+不新增也不删除系统能力。
 
 逐版本的改动记录见 [CHANGELOG.md](CHANGELOG.md)。
 
