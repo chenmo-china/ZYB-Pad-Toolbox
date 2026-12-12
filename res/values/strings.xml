@@ -1,0 +1,15 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">玩机工具箱</string>
+    <string-array name="xposed_scope">
+        <item>com.android.settings</item>
+        <!-- 搜索页（Settings Suggestions）是独立 App，要让它也跟主题走就必须单独勾选。
+             LSPosed 里会显示成「推荐作用域」，需要手动打开。 -->
+        <item>com.android.settings.intelligence</item>
+        <!-- 锁屏增强跑在 SystemUI 进程里，同样需要手动勾选「系统界面」。 -->
+        <item>com.android.systemui</item>
+        <!-- Android 14 把「无障碍菜单」从 SystemUI 拆成了独立 APK，进程也是独立的，
+             要让它跟主题走就必须单独勾选（LSPosed 里不会自动推荐）。 -->
+        <item>com.android.systemui.accessibility.accessibilitymenu</item>
+    </string-array>
+</resources>

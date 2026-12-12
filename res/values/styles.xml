@@ -1,0 +1,13 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!--
+      和系统设置的 Theme.Settings.NoActionBar 一个套路：继承 Theme.DeviceDefault.Settings
+      （系统设置的父主题 Theme.SettingsBase 就是它），只把 ActionBar 关掉，
+      让页面自己画标题栏，避免出现两层标题。
+    -->
+    <style name="Theme.NativeSettings" parent="@android:style/Theme.DeviceDefault.Settings">
+        <item name="android:windowNoTitle">true</item>
+        <item name="android:windowActionBar">false</item>
+        <item name="android:windowBackground">?android:attr/colorBackground</item>
+    </style>
+</resources>

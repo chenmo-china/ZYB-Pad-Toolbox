@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="24dp"
+    android:height="24dp"
+    android:viewportWidth="24"
+    android:viewportHeight="24">
+    <!-- 竖屏：竖着放的手机 + 旋转箭头 -->
+    <path
+        android:fillColor="#FFFFFFFF"
+        android:pathData="M8,2h8a2.4,2.4 0 0 1 2.4,2.4v11.2a2.4,2.4 0 0 1 -2.4,2.4h-8a2.4,2.4 0 0 1 -2.4,-2.4v-11.2a2.4,2.4 0 0 1 2.4,-2.4zM8,4.2a0.6,0.6 0 0 0 -0.6,0.6v10.4a0.6,0.6 0 0 0 0.6,0.6h8a0.6,0.6 0 0 0 0.6,-0.6v-10.4a0.6,0.6 0 0 0 -0.6,-0.6zM11,15.6h2a0.9,0.9 0 0 1 0,1.8h-2a0.9,0.9 0 0 1 0,-1.8z" />
+    <path
+        android:fillColor="#FFFFFFFF"
+        android:pathData="M3.4,17.2a8.8,8.8 0 0 0 2.6,3.1l-0.4,1.5a1,1 0 0 0 1.2,1.2l3.6,-0.9a1,1 0 0 0 0.7,-1.2l-0.9,-3.6a1,1 0 0 0 -1.7,-0.4l-0.7,0.7a6.6,6.6 0 0 1 -2.1,-2.6 0.9,0.9 0 0 0 -1.6,0.8zM20.6,6.8a8.8,8.8 0 0 0 -2.6,-3.1l0.4,-1.5a1,1 0 0 0 -1.2,-1.2l-3.6,0.9a1,1 0 0 0 -0.7,1.2l0.9,3.6a1,1 0 0 0 1.7,0.4l0.7,-0.7a6.6,6.6 0 0 1 2.1,2.6 0.9,0.9 0 0 0 1.6,-0.8z" />
+</vector>

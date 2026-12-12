@@ -1,0 +1,24 @@
+# ---- 构建产物 ----
+build/
+*.apk
+*.ap_
+*.dex
+
+# ---- 签名密钥：绝不外泄 ----
+# 密码是公开的 android，但文件本身不能进仓库 ——
+# 别人拿到就能签出同样的包，覆盖安装你的模块。
+keystore/
+*.jks
+*.keystore
+
+# ---- 解包 / 临时目录 ----
+.tmp/
+*.new
+.wtest
+
+# ---- 编辑器 / 系统 ----
+.idea/
+*.iml
+.DS_Store
+Thumbs.db
+desktop.ini

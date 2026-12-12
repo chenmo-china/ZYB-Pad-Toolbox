@@ -1,0 +1,13 @@
+/* SPDX-License-Identifier: GPL-3.0-or-later */
+package de.robv.android.xposed.callbacks;
+
+public class XC_LoadPackage {
+
+    public static class LoadPackageParam {
+        public String packageName;
+        public String processName;
+        public ClassLoader classLoader;
+        public boolean isFirstApplication;
+        public Object appInfo;
+    }
+}

@@ -1,0 +1,54 @@
+<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    package="com.zyb.settingsenhance"
+    android:versionCode="1"
+    android:versionName="1.0">
+
+    <uses-sdk android:minSdkVersion="31" android:targetSdkVersion="31" />
+
+    <queries>
+        <package android:name="com.android.settings" />
+    </queries>
+
+    <application
+        android:allowBackup="false"
+        android:icon="@mipmap/ic_launcher"
+        android:roundIcon="@mipmap/ic_launcher"
+        android:label="@string/app_name"
+        android:supportsRtl="true"
+        android:theme="@android:style/Theme.DeviceDefault.Light.NoActionBar">
+
+        <!--
+          模块声明已经迁到 libxposed：META-INF/xposed/{java_init.list,module.prop,scope.list}。
+          老的 xposedmodule / xposedminversion / xposedscope 三件套必须删掉 ——
+          留着的话 LSPosed 会优先按老方式（读 assets/xposed_init + 要求入口类实现
+          IXposedHookLoadPackage）加载，而 HookEntry 现在继承的是 XposedModule，
+          老路径直接找不到入口，表现为「模块装了但完全不生效」。
+
+          xposedsharedprefs 也一并去掉：本模块的 XSharedPreferences 是自实现的
+          （直接读 /data/data/<pkg>/shared_prefs/*.xml），不依赖框架注入。
+        -->
+
+        <activity
+            android:name=".MainActivity"
+            android:exported="true"
+            android:label="@string/app_name">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+        </activity>
+
+        <activity
+            android:name=".PortraitActivity"
+            android:exported="false"
+            android:label="竖屏设置"
+            android:theme="@style/Theme.NativeSettings" />
+
+        <provider
+            android:name=".ConfigProvider"
+            android:authorities="com.zyb.settingsenhance.config"
+            android:exported="true" />
+    </application>
+
+</manifest>

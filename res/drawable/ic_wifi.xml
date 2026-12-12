@@ -1,0 +1,36 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  Material「WLAN」图标。
+  设置包里的 ic_settings_wireless 用 ?android:colorPrimary 填充 + ?android:colorControlNormal 染色，
+  在深色主题下会跟着主题色跑偏，和旁边一堆 *_white 图标风格不一致，所以这里自带一份纯白描边。
+  浅色模式由 ThemeApplier 统一 setColorFilter 反色，不需要另做一份。
+
+  尺寸：侧边栏图标槽位是 36dp 的 FIT_CENTER ImageView（dimen/zyb_header_item_icon_size），
+  实际视觉大小取决于路径在 24 视口里占多少。
+
+  2026-11-28 实测（设备 2176x1600 / density 240，槽位 54px）：
+    ic_apps 20x22px、通知 19x22、电池 16x23、安全 20x23、壁纸 22x22、隐私 22x22
+  即厂商那批图标的最大边只有 ~22px，折合 24 视口里约 10 个单位。
+  本图标原内容横向 1~23 共 22 个单位，×0.44 后约 9.7 个单位 ≈ 22px，与上面一致。
+-->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="24dp"
+    android:height="24dp"
+    android:viewportWidth="24"
+    android:viewportHeight="24">
+    <group
+        android:pivotX="12"
+        android:pivotY="12"
+        android:scaleX="0.44"
+        android:scaleY="0.44">
+        <path
+            android:fillColor="#FFFFFFFF"
+            android:pathData="M1,9l2,2c4.97,-4.97 13.03,-4.97 18,0l2,-2C16.93,2.93 7.08,2.93 1,9z" />
+        <path
+            android:fillColor="#FFFFFFFF"
+            android:pathData="M5,13l2,2c2.76,-2.76 7.24,-2.76 10,0l2,-2C15.14,9.14 8.87,9.14 5,13z" />
+        <path
+            android:fillColor="#FFFFFFFF"
+            android:pathData="M9,17l3,3 3,-3c-1.65,-1.66 -4.34,-1.66 -6,0z" />
+    </group>
+</vector>

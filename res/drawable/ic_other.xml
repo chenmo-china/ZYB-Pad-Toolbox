@@ -1,0 +1,22 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  「其他」入口图标（Material dashboard，四块拼接，区别于「应用」的点阵）。
+  厂商的 ic_settings_all 是 3~21（18 个单位）且 fillColor 是纯黑，
+  深色背景下几乎看不见；这里换成纯白并缩到和 ic_apps 一样的视觉大小
+  （实测 ic_apps 渲染后最大边 ~22px ≈ 24 视口里 10 个单位，18 → 10 故 ×0.54）。
+-->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="24dp"
+    android:height="24dp"
+    android:viewportWidth="24"
+    android:viewportHeight="24">
+    <group
+        android:pivotX="12"
+        android:pivotY="12"
+        android:scaleX="0.54"
+        android:scaleY="0.54">
+        <path
+            android:fillColor="#FFFFFFFF"
+            android:pathData="M3,13h8V3H3v10zM3,21h8v-6H3v6zM13,21h8V11h-8v10zM13,3v6h8V3h-8z" />
+    </group>
+</vector>

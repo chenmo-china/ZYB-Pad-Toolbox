@@ -1,0 +1,27 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  Material「音量」图标（喇叭 + 声波）：替换设置包里带圆底的 ic_settings_sound。
+  实测厂商那批图标渲染后最大边只有 ~22px（24 视口里约 10 个单位），
+  本图标原内容 3~21 共 18 个单位，×0.54 后约 9.7 个单位 ≈ 22px。
+-->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="24dp"
+    android:height="24dp"
+    android:viewportWidth="24"
+    android:viewportHeight="24">
+    <group
+        android:pivotX="12"
+        android:pivotY="12"
+        android:scaleX="0.54"
+        android:scaleY="0.54">
+        <path
+            android:fillColor="#FFFFFFFF"
+            android:pathData="M3,9v6h4l5,5V4L7,9H3z" />
+        <path
+            android:fillColor="#FFFFFFFF"
+            android:pathData="M16.5,12c0,-1.77 -1.02,-3.29 -2.5,-4.03v8.05c1.48,-0.73 2.5,-2.25 2.5,-4.02z" />
+        <path
+            android:fillColor="#FFFFFFFF"
+            android:pathData="M14,3.23v2.06c2.89,0.86 5,3.54 5,6.71s-2.11,5.85 -5,6.71v2.06c4.01,-0.91 7,-4.49 7,-8.77s-2.99,-7.86 -7,-8.77z" />
+    </group>
+</vector>
