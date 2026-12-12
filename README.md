@@ -2,9 +2,12 @@
 
 作业帮学习机（ZPD1201 / Android 12）的 LSPosed / Xposed 增强模块。
 
-> 包名保持 `com.zyb.settingsenhance` 不变 —— 改包名等于换一个 App，LSPosed 作用域要重配、
-> 已有开关全部丢失，还得卸载重装。桌面图标名是「玩机工具箱 Pro」，仓库名是 `ZYB-Pad-Toolbox`，
-> 三者指的是同一个东西。
+> 包名 `com.zyb.padtoolbox`，桌面图标名「玩机工具箱 Pro」，仓库名 `ZYB-Pad-Toolbox`
+> —— 三者指的是同一个东西。
+>
+> 早期版本的包名是 `com.zyb.settingsenhance`，两者是**互相独立的 App**，
+> 升级到新包名需要：卸载旧版 → 安装新版 → 在 LSPosed 里重新启用模块并重新勾选作用域
+> → 重新配置开关（旧版的设置不会迁移）。
 
 模块最初只改 `com.android.settings`（设置 4.0），后来扩展到桌面多任务、快捷设置面板，
 所以名字里的「设置」已经不够用了。
