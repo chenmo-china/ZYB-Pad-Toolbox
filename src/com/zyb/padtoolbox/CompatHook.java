@@ -106,6 +106,67 @@ public final class CompatHook {
      * `switchToFragment(类名, args, …)`，可加载任意 Fragment），
      * 所以同一个 Intent 丢过去，页面照常打开、强转自然成立、后续层级也一路正常。
      */
+    /**
+     * dashboard 类页面在 ROM 里可能有自己的专用宿主 Activity
+     * （`Settings$XxxDashboardActivity`，都是 `SettingsActivity` 的子类）。
+     *
+     * <p>为什么必须用它们：二级页的跳转是这个形状——
+     * `Intent(ACTION_MAIN) + FLAG_ACTIVITY_NEW_TASK + cmp=<宿主类>`
+     * （真机日志：`START u0 {act=android.intent.action.MAIN flg=0x10000000
+     * cmp=com.android.settings/.SettingsActivity (has extras)}`）。
+     * 如果宿主本身就是 `SettingsActivity`、而且它正好是所在任务栈的**根**，
+     * 这个 NEW_TASK 启动会被系统判成「任务已经存在」：不新建实例，
+     * 只把任务提到前台并把 Intent 交给根 Activity 的 `onNewIntent`。
+     * AOSP 的 `SettingsActivity.onNewIntent` 是空实现，什么都不做——
+     * 于是「无线调试」「快捷设置开发者图块」这类二级页点了毫无反应，
+     * 也就是用户说的「无法点击」（`dumpsys activity` 里 `launchCount` 始终是 1，
+     * 栈里也没有新记录，可复现）。
+     *
+     * <p>换成 ROM 自带的专用 Activity 当根之后，二级页的目标类不再是根 Activity，
+     * 系统就会正常新建实例压栈（真机已验证：无线调试页、快捷设置图块页都能打开，
+     * 返回也能一层层退回开发者选项）。
+     */
+    private static final java.util.HashMap<String, String> DEDICATED_HOST =
+            new java.util.HashMap<>();
+
+    static {
+        DEDICATED_HOST.put(
+                "com.android.settings.development.DevelopmentSettingsDashboardFragment",
+                "com.android.settings.Settings$DevelopmentSettingsDashboardActivity");
+    }
+
+    /** 统一构造「把某个二级页交给谁承载」的 Intent，三处路由共用。 */
+    private static android.content.Intent buildHostIntent(Activity host, String fragmentName,
+            android.content.Intent base, Bundle args, int titleRes, CharSequence title) {
+        android.content.Intent out = base == null
+                ? new android.content.Intent() : new android.content.Intent(base);
+        String dedicated = DEDICATED_HOST.get(fragmentName);
+        if (dedicated != null) {
+            out.setClassName(host.getPackageName(), dedicated);
+            // 专用宿主自己就会加载对应的 dashboard，把「加载哪个 Fragment」的指令去掉，
+            // 免得跟它的默认内容打架
+            out.removeExtra(":settings:show_fragment");
+            out.removeExtra(":settings:show_fragment_title_resid");
+            out.removeExtra(":settings:show_fragment_title");
+            out.putExtra(":settings:show_fragment_as_subsetting", true);
+            return out;
+        }
+        out.setClassName(host.getPackageName(), "com.android.settings.SettingsActivity");
+        out.putExtra(":settings:show_fragment", fragmentName);
+        // 二级页在新 Activity 里应显示返回箭头
+        out.putExtra(":settings:show_fragment_as_subsetting", true);
+        if (args != null) {
+            out.putExtra(":settings:show_fragment_args", args);
+        }
+        if (titleRes != 0) {
+            out.putExtra(":settings:show_fragment_title_resid", titleRes);
+        }
+        if (title != null) {
+            out.putExtra(":settings:show_fragment_title", title);
+        }
+        return out;
+    }
+
     private static void hookInnerFragmentHost(ClassLoader cl) {
         final java.util.HashSet<String> risky = new java.util.HashSet<>();
         String[] names = {
@@ -163,16 +224,13 @@ public final class CompatHook {
                                     return;
                                 }
                                 Activity host = (Activity) param.thisObject;
-                                android.content.Intent out = new android.content.Intent(in);
-                                out.setClassName(host.getPackageName(),
-                                        "com.android.settings.SettingsActivity");
-                                // 二级页在新 Activity 里应显示返回箭头
-                                out.putExtra(":settings:show_fragment_as_subsetting", true);
+                                android.content.Intent out =
+                                        buildHostIntent(host, name, in, null, 0, null);
                                 host.startActivity(out);
                                 // 原方法整个跳过：不再往 ZybSettings 里塞这个 Fragment
                                 SafeHook.setResult(param, null);
-                                XposedBridge.log("SettingsEnhance: 二级页改由 SettingsActivity 承载: "
-                                        + name);
+                                XposedBridge.log("SettingsEnhance: 二级页改由 "
+                                        + out.getComponent().getClassName() + " 承载: " + name);
                             } catch (Throwable t) {
                                 // 路由失败就退回原逻辑，最多是原来的闪退，不会更糟
                                 XposedBridge.log("SettingsEnhance: 二级页路由失败: " + t);
@@ -205,16 +263,12 @@ public final class CompatHook {
                                 Activity host = (Activity) param.thisObject;
                                 android.content.Intent in =
                                         (android.content.Intent) param.args[1];
-                                android.content.Intent out = in == null
-                                        ? new android.content.Intent() : new android.content.Intent(in);
-                                out.setClassName(host.getPackageName(),
-                                        "com.android.settings.SettingsActivity");
-                                out.putExtra(":settings:show_fragment", name);
-                                out.putExtra(":settings:show_fragment_as_subsetting", true);
+                                android.content.Intent out =
+                                        buildHostIntent(host, name, in, null, 0, null);
                                 host.startActivity(out);
                                 SafeHook.setResult(param, null);
-                                XposedBridge.log("SettingsEnhance: 侧边栏页改由 SettingsActivity 承载: "
-                                        + name);
+                                XposedBridge.log("SettingsEnhance: 侧边栏页改由 "
+                                        + out.getComponent().getClassName() + " 承载: " + name);
                             } catch (Throwable t) {
                                 XposedBridge.log("SettingsEnhance: 侧边栏路由失败: " + t);
                             }
@@ -245,24 +299,18 @@ public final class CompatHook {
                                     return;
                                 }
                                 Activity host = (Activity) param.thisObject;
-                                android.content.Intent out = new android.content.Intent();
-                                out.setClassName(host.getPackageName(),
-                                        "com.android.settings.SettingsActivity");
-                                out.putExtra(":settings:show_fragment", name);
-                                out.putExtra(":settings:show_fragment_as_subsetting", true);
-                                if (param.args[1] instanceof Bundle) {
-                                    out.putExtra(":settings:show_fragment_args",
-                                            (Bundle) param.args[1]);
-                                }
-                                if (param.args[3] instanceof Integer
-                                        && ((Integer) param.args[3]) != 0) {
-                                    out.putExtra(":settings:show_fragment_title_resid",
-                                            (Integer) param.args[3]);
-                                }
+                                Bundle args = param.args[1] instanceof Bundle
+                                        ? (Bundle) param.args[1] : null;
+                                int titleRes = param.args[3] instanceof Integer
+                                        ? (Integer) param.args[3] : 0;
+                                CharSequence title = param.args[4] instanceof CharSequence
+                                        ? (CharSequence) param.args[4] : null;
+                                android.content.Intent out =
+                                        buildHostIntent(host, name, null, args, titleRes, title);
                                 host.startActivity(out);
                                 SafeHook.setResult(param, null);
                                 XposedBridge.log("SettingsEnhance: 侧边栏 switchToFragment 改由 "
-                                        + "SettingsActivity 承载: " + name);
+                                        + out.getComponent().getClassName() + " 承载: " + name);
                             } catch (Throwable t) {
                                 XposedBridge.log("SettingsEnhance: switchToFragment 路由失败: " + t);
                             }
