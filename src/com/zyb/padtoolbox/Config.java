@@ -300,6 +300,20 @@ public final class Config {
     /** 自由窗口自定义高度（屏高百分比，10~100）。 */
     public static final String KEY_FREEFORM_H = "freeform_h";
 
+    /**
+     * 小窗置顶：回到桌面时，把刚用过的那个自由窗口重新提到最前。
+     *
+     * <p>默认开。关掉后按主页键小窗会被桌面盖住（系统原生表现）。
+     */
+    public static final String KEY_FREEFORM_ONTOP = "freeform_ontop";
+
+    /**
+     * 三键导航栏背景始终透明（默认开）。
+     *
+     * <p>不开的话，有小窗/分屏浮在桌面上时底部会变成纯黑。
+     */
+    public static final String KEY_NAVBAR_TRANSPARENT = "navbar_transparent";
+
     /** 「关于」页连点 5 次解锁的软件开发者选项。只存 prefs，不镜像。 */
     public static final String KEY_DEV_UNLOCKED = "dev_unlocked";
 
@@ -403,6 +417,12 @@ public final class Config {
     public static volatile int freeformW = 70;
 
     public static volatile int freeformH = 70;
+
+    /** 小窗置顶：回桌面后把刚用过的自由窗口重新提到最前。 */
+    public static volatile boolean freeformOnTop = false;
+
+    /** 三键导航栏背景始终透明。 */
+    public static volatile boolean navbarTransparent = true;
 
     /** 「关于」页连点 5 次解锁的软件开发者选项。 */
     public static volatile boolean devUnlocked;
@@ -566,6 +586,12 @@ public final class Config {
         if (KEY_FREEFORM_H.equals(prefsKey)) {
             return "se_freeform_h";
         }
+        if (KEY_FREEFORM_ONTOP.equals(prefsKey)) {
+            return "se_freeform_ontop";
+        }
+        if (KEY_NAVBAR_TRANSPARENT.equals(prefsKey)) {
+            return "se_navbar_transparent";
+        }
         return null;
     }
 
@@ -652,6 +678,8 @@ public final class Config {
         freeformCustom = sysBool(context, "se_freeform_custom", freeformCustom);
         freeformW = sysInt(context, "se_freeform_w", freeformW);
         freeformH = sysInt(context, "se_freeform_h", freeformH);
+        freeformOnTop = sysBool(context, "se_freeform_ontop", freeformOnTop);
+        navbarTransparent = sysBool(context, "se_navbar_transparent", navbarTransparent);
     }
 
     private static boolean readFromProvider(Context context) {
@@ -696,6 +724,8 @@ public final class Config {
             freeformCustom = b.getBoolean(KEY_FREEFORM_CUSTOM, false);
             freeformW = b.getInt(KEY_FREEFORM_W, 70);
             freeformH = b.getInt(KEY_FREEFORM_H, 70);
+            freeformOnTop = b.getBoolean(KEY_FREEFORM_ONTOP, false);
+            navbarTransparent = b.getBoolean(KEY_NAVBAR_TRANSPARENT, true);
             devUnlocked = b.getBoolean(KEY_DEV_UNLOCKED, false);
             disclaimerOk = b.getBoolean(KEY_DISCLAIMER_OK, false);
             clearRetired();
@@ -745,6 +775,8 @@ public final class Config {
             freeformCustom = p.getBoolean(KEY_FREEFORM_CUSTOM, false);
             freeformW = p.getInt(KEY_FREEFORM_W, 70);
             freeformH = p.getInt(KEY_FREEFORM_H, 70);
+            freeformOnTop = p.getBoolean(KEY_FREEFORM_ONTOP, false);
+            navbarTransparent = p.getBoolean(KEY_NAVBAR_TRANSPARENT, true);
             devUnlocked = p.getBoolean(KEY_DEV_UNLOCKED, false);
             disclaimerOk = p.getBoolean(KEY_DISCLAIMER_OK, false);
             clearRetired();

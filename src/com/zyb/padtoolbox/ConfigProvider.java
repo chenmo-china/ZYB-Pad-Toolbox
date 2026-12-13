@@ -120,6 +120,10 @@ public class ConfigProvider extends ContentProvider {
                 sp.getBoolean(Config.KEY_FREEFORM_CUSTOM, false));
         out.putInt(Config.KEY_FREEFORM_W, sp.getInt(Config.KEY_FREEFORM_W, 70));
         out.putInt(Config.KEY_FREEFORM_H, sp.getInt(Config.KEY_FREEFORM_H, 70));
+        out.putBoolean(Config.KEY_FREEFORM_ONTOP,
+                sp.getBoolean(Config.KEY_FREEFORM_ONTOP, false));
+        out.putBoolean(Config.KEY_NAVBAR_TRANSPARENT,
+                sp.getBoolean(Config.KEY_NAVBAR_TRANSPARENT, true));
         out.putBoolean(Config.KEY_DEV_UNLOCKED,
                 sp.getBoolean(Config.KEY_DEV_UNLOCKED, false));
         out.putBoolean(Config.KEY_DISCLAIMER_OK,

@@ -195,6 +195,12 @@ public class HookEntry extends XposedModule {
             } catch (Throwable t) {
                 XposedBridge.log("SettingsEnhance: freeform size hook failed: " + t);
             }
+            // 三键导航栏背景透明：导航栏是小窗/分屏时变黑的问题在 SystemUI 这一层
+            try {
+                NavBarTransparentHook.install(lpparam.classLoader);
+            } catch (Throwable t) {
+                XposedBridge.log("SettingsEnhance: navbar transparent hook failed: " + t);
+            }
             return;
         }
         // 桌面（作业帮 6.3.2，AOSP 14 分支的 Launcher3 fork）：

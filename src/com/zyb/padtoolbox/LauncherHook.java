@@ -18,6 +18,9 @@ import android.content.res.ColorStateList;
 import android.content.res.Configuration;
 import android.graphics.drawable.Drawable;
 import android.os.Bundle;
+import android.os.Handler;
+import android.os.Looper;
+import android.os.SystemClock;
 import android.util.TypedValue;
 import android.view.Gravity;
 import android.view.View;
@@ -26,6 +29,8 @@ import android.view.ViewParent;
 import android.widget.Button;
 import android.widget.FrameLayout;
 import android.widget.LinearLayout;
+
+import java.util.List;
 
 import de.robv.android.xposed.XC_MethodHook;
 import de.robv.android.xposed.XposedBridge;
@@ -312,6 +317,86 @@ public final class LauncherHook {
         }
     }
 
+    /** {@link #alignActionsBar} 复用，避免每帧 new int[2]。 */
+    private static final int[] sBarLoc = new int[2];
+    private static final int[] sRvLoc = new int[2];
+
+    /**
+     * 把底部动作栏（屏幕截图 / 全部清除 / 拆分）摆到屏幕水平居中、贴着卡片下沿。
+     *
+     * <p><b>为什么要自己摆。</b>这行按钮是加在 {@code OverviewActionsView} 上、
+     * {@code gravity = BOTTOM | CENTER_HORIZONTAL}。两个问题：
+     * <ol>
+     *   <li>{@code OverviewActionsView} 是 {@code RecentsView} 的子视图，而
+     *       {@code RecentsView} 左边有约 1016px 的 padding（给左侧那列小卡留的位置）。
+     *       「在父容器里居中」实际落到屏幕上就偏右 440 多像素 —— 实测按钮中心
+     *       在 x≈1535，屏幕中心是 1088。</li>
+     *   <li>原生把动作栏钉在「大卡底部」。开了「大卡对齐双小卡」之后大卡变高，
+     *       动作栏跟着上移，正好压到卡片下边缘上。</li>
+     * </ol>
+     *
+     * <p>这里不去改构建时定的 gravity，而是每轮布局后按屏幕坐标补一个
+     * translation，差多少补多少；收敛后差值为 0，自然停手。
+     */
+    private static void alignActionsBar(Object recents) {
+        if (!(recents instanceof View)) {
+            return;
+        }
+        View rv = (View) recents;
+        try {
+            Object av = SafeHook.field(recents, "mActionsView");
+            if (!(av instanceof View)) {
+                return;
+            }
+            View actions = (View) av;
+            View row = actions.findViewWithTag(TAG_ACTIONS);
+            if (row == null || row.getVisibility() != View.VISIBLE
+                    || row.getWidth() <= 0 || row.getHeight() <= 0) {
+                return;
+            }
+            rv.getLocationOnScreen(sRvLoc);
+            row.getLocationOnScreen(sBarLoc);
+
+            // 水平：以「大卡的中心」为基准，而不是屏幕中心。
+            // 这一行按钮操作的是当前那张大卡（截图 / 清空 / 拆分都作用于它），
+            // 所以视觉上它该跟着大卡走 —— 原生 Launcher3 也是挂在 focused 卡下面的。
+            // 按屏幕居中会明显偏左：大卡占右侧 2/3，屏幕中心落在它左半边。
+            int targetCx = sRvLoc[0] + rv.getWidth() / 2;
+            View bigForX = focusedCard(recents);
+            if (bigForX != null && bigForX.getWidth() > 0) {
+                bigForX.getLocationOnScreen(sBigLoc);
+                targetCx = sBigLoc[0] + bigForX.getWidth() / 2;
+            }
+            int curCx = sBarLoc[0] + row.getWidth() / 2;
+            int dx = targetCx - curCx;
+
+            // 垂直：只在开了「大卡对齐双小卡」时兜底 —— 保证这一行不压在卡片上，
+            // 至少留出 gap。没开的时候完全交给原生，避免把原本正常的位置改坏。
+            int dy = 0;
+            if (Config.bigCardTall) {
+                View big = focusedCard(recents);
+                if (big != null) {
+                    int[] bigLoc = sBigLoc;
+                    big.getLocationOnScreen(bigLoc);
+                    int bigBottom = bigLoc[1] + big.getHeight();
+                    int gap = dp(rv.getContext(), 14);
+                    int want = bigBottom + gap - sBarLoc[1];
+                    if (want > 0) {
+                        dy = want;   // 只往下推，不往上拉
+                    }
+                }
+            }
+
+            if (Math.abs(dx) > 1) {
+                actions.setTranslationX(actions.getTranslationX() + dx);
+            }
+            if (dy > 1) {
+                actions.setTranslationY(actions.getTranslationY() + dy);
+            }
+        } catch (Throwable ignored) {
+        }
+    }
+
     public static void install(ClassLoader cl) {
         hookLauncherOrientation(cl);
         hookHomeOverlay(cl);
@@ -319,12 +404,15 @@ public final class LauncherHook {
         hookRecentsBar(cl);
         hookRecentsGrid(cl);
         hookCardAspect(cl);
-        hookFocusedTaskRatio(cl);
+        // hookFocusedTaskRatio 不再安装，原因见该方法的注释：它和
+        // hookLastComputedTaskSize 互相喂数据，ratio 与 side 同时带上宽度，
+        // 算出来是平方关系。大卡高度统一交给 applyBigCardSize 直接写 LayoutParams。
         hookLastComputedTaskSize(cl);
         hookRecentsScroll(cl);
         hookTaskLongPress(cl);
         hookRecentsLayout(cl);
         hookRecentsLaunch(cl);
+        hookFreeformOnTop(cl);
         hookFocusedTaskView(cl);
         hookGridProgress(cl);
         hookDismissEnd(cl);
@@ -831,8 +919,21 @@ public final class LauncherHook {
     /**
      * 钩 {@code RecentsView.getFocusedTaskRatio()}，把大卡拉长到「两行小卡」那么高。
      *
-     * <p><b>为什么必须钩这个方法。</b>反汇编 {@code TaskView.updateTaskSize()} 之后
-     * 才看清大卡和小卡走的是两个完全不同的比例入口：
+     * <p><b>当前已停用，{@link #install} 里不再调用。</b>原因不是钩点选错了，而是
+     * 它和 {@link #hookLastComputedTaskSize} 会互相喂数据，最终变成平方关系：
+     * <pre>
+     *   本方法：bigW = getLastComputedTaskSize().width()   // ← 已被下一个钩子改成 3×小卡宽
+     *          ratio = bigW / bodyH
+     *   updateTaskSize()：side = max(w, h)                 // ← w 也是 3×小卡宽
+     *                     height = side * ratio           // ← 宽度进了两次
+     * </pre>
+     * 实测「算出来 1063、渲染成 1104」这种对不上的数字就是这么来的。
+     *
+     * <p>现在大卡高度统一由 {@link #applyBigCardSize} 直接写 {@code LayoutParams}，
+     * 宽度仍由 {@link #hookLastComputedTaskSize} 提供基准。保留本方法是为了留下
+     * 反汇编结论，将来若要回到 ratio 路线，必须改成从字段读原始高度、绕开钩子。
+     *
+     * <p>下面这段结论仍然有效：大卡和小卡走两个完全不同的比例入口，
      * <pre>
      *   Rect r = recentsView.getLastComputedTaskSize();
      *   float ratio = isFocusedTask()
@@ -841,13 +942,7 @@ public final class LauncherHook {
      *   int side = Math.max(w, h);
      *   height = ratio &lt;= 1 ? (int) (side / ratio) : (int) (side * ratio);
      * </pre>
-     * 我们早先只钩了 {@code getVisibleThumbnailRatio}（那是小卡的），
-     * 所以怎么调大卡高度都不动 —— 那个钩子根本管不到大卡。
-     *
-     * <p>{@code getFocusedTaskRatio()} 本体只有一行 {@code return mFocusedTaskRatio}，
-     * 改返回值最省事，也不用担心这个字段被谁重算覆盖。
-     *
-     * <p>开关关掉时<b>一个字节都不碰</b>，大卡立刻回到原生比例。
+     * 只钩 {@code getVisibleThumbnailRatio} 是管不到大卡的。
      */
     private static void hookFocusedTaskRatio(ClassLoader cl) {
         try {
@@ -1005,47 +1100,72 @@ public final class LauncherHook {
             if (count < 2) {
                 return;
             }
-            Object gs = XposedHelpers.getObjectField(recents, "mLastComputedGridTaskSize");
-            if (!(gs instanceof android.graphics.Rect)) {
-                return;
+            // 这里不再读 mLastComputedGridTaskSize 当标准高：它跟卡片的
+            // getHeight() 对不上，拿它过滤会把所有卡筛掉（实测 sTwoRowHeight
+            // 恒为 0）。标准高改由下面「非大卡里最矮的那张」现算。
+            Object big = bigTaskView(recents);
+            // 「大卡」可能不止一张：自由窗口（小窗）的任务在最近任务里也是一张
+            // 宽卡，实测宽度 1455，正好和我们 3×小卡宽撞上。只排除一张的话，
+            // 另一张会被当成小卡混进统计，把 twoRow 算成 516（真实 1221）。
+            // 所以这里按宽度排除所有宽卡，而不是按对象排除一张。
+            int smallW = gridSmallWidth(recents);
+
+            // 先扫一遍，收集所有「非大卡」的卡片和它们的实际高度。
+            // 标准小卡高度取其中**最矮**的那个 —— 不能用
+            // mLastComputedGridTaskSize.height()：那个值跟卡片的 getHeight()
+            // 对不上（实测差得挺多），拿它当过滤标准会把所有卡都筛掉，
+            // 于是 sTwoRowHeight 永远是 0，齐平完全不生效。
+            int n = 0;
+            View[] vs = new View[count];
+            int[] tops = new int[count];
+            int[] hs = new int[count];
+            int stdH = Integer.MAX_VALUE;
+            for (int i = 0; i < count; i++) {
+                Object tv = XposedHelpers.callMethod(recents, "getTaskViewAt", i);
+                if (!(tv instanceof View)) {
+                    continue;
+                }
+                if (tv == big) {
+                    continue;   // 大卡不参与，它的高度正是要改的东西
+                }
+                if (smallW > 0 && ((View) tv).getWidth() >= smallW * 1.25f) {
+                    continue;   // 另一张宽卡（小窗），同样不参与
+                }
+                View v = (View) tv;
+                if (v.getVisibility() != View.VISIBLE || v.getHeight() <= 0) {
+                    continue;
+                }
+                vs[n] = v;
+                // 必须用 top + translationY：网格布局里所有 TaskView 的 top 都是 0，
+                // 真正的位置全在 translationY 上。只用 getTop() 会得到
+                // 「每张卡都在 y=0」，量出来的总高永远等于一张卡的高度。
+                tops[n] = v.getTop() + Math.round(v.getTranslationY());
+                hs[n] = v.getHeight();
+                if (hs[n] < stdH) {
+                    stdH = hs[n];
+                }
+                n++;
             }
-            int smallH = ((android.graphics.Rect) gs).height();
-            if (smallH <= 0) {
-                return;
+            if (n < 2 || stdH == Integer.MAX_VALUE) {
+                return;   // 小卡不到两张，量不出两行
             }
-            Object big = biggestTaskView(recents);
+
             java.util.TreeSet<Integer> rows = new java.util.TreeSet<Integer>();
             int minTop = Integer.MAX_VALUE;
             int maxBottom = Integer.MIN_VALUE;
             View firstRow = null;
-            for (int i = 0; i < count; i++) {
-                Object tv = XposedHelpers.callMethod(recents, "getTaskViewAt", i);
-                if (!(tv instanceof View) || tv == big) {
-                    continue;   // 大卡不参与，它的高度正是要改的东西
-                }
-                View v = (View) tv;
-                if (v.getVisibility() != View.VISIBLE) {
+            for (int i = 0; i < n; i++) {
+                // 只认标准小卡高度。过渡帧里尺寸异常的卡不参与，
+                // 否则它们的 translationY 和高度会把 maxBottom 撑大
+                // （实测量出 1221，真实只有 1050，大卡就整体偏 20px）。
+                if (Math.abs(hs[i] - stdH) > 8) {
                     continue;
                 }
-                // 只认「标准小卡高度」的卡。大卡（已经被拉到两行高）、
-                // 过渡帧里的异常尺寸，一律不参与 —— 否则它们的 translationY
-                // 和高度会把 maxBottom 撑大（实测量出 1221，真实只有 1050，
-                // 大卡就整体往下偏 20px，看起来「没齐平」）。
-                if (Math.abs(v.getHeight() - smallH) > 8) {
-                    continue;
-                }
-                rows.add(v.getTop() + Math.round(v.getTranslationY()));
-                // 同时记下所有小卡的上沿最小值、下沿最大值 ——
-                // 这两个数一减就是「两行小卡的总高」，比拿行距去推更准。
-                //
-                // 必须用 top + translationY：网格布局里所有 TaskView 的 top 都是 0，
-                // 真正的位置全在 translationY 上。只用 getTop() 会得到
-                // 「每张卡都在 y=0」，量出来的总高永远等于一张卡的高度。
-                int top = v.getTop() + Math.round(v.getTranslationY());
-                int bottom = top + v.getHeight();
-                if (top < minTop) {
-                    minTop = top;
-                    firstRow = v;   // 上沿最靠上的那张 = 第一行
+                rows.add(tops[i]);
+                int bottom = tops[i] + hs[i];
+                if (tops[i] < minTop) {
+                    minTop = tops[i];
+                    firstRow = vs[i];   // 上沿最靠上的那张 = 第一行
                 }
                 if (bottom > maxBottom) {
                     maxBottom = bottom;
@@ -1057,8 +1177,8 @@ public final class LauncherHook {
             // 两行小卡的总高（第一行上沿 → 第二行下沿）
             if (minTop != Integer.MAX_VALUE && maxBottom > minTop) {
                 int h = maxBottom - minTop;
-                // 只有一行时 h ≈ smallH，没意义；超过 4 行高也不正常
-                if (h > smallH && h < smallH * 4) {
+                // 只有一行时 h ≈ stdH，没意义；超过 4 行高也不正常
+                if (h > stdH && h < stdH * 4) {
                     sTwoRowHeight = h;
                 }
             }
@@ -1070,13 +1190,35 @@ public final class LauncherHook {
             if (first == null || second == null) {
                 return;
             }
-            int gap = second - first - smallH;
+            int gap = second - first - stdH;
             // 合理范围 0 ~ 两倍小卡高。超出说明这两个不是同一列的上下两张，别用。
-            if (gap >= 0 && gap <= smallH * 2) {
+            if (gap >= 0 && gap <= stdH * 2) {
                 sGridRowGap = gap;
             }
         } catch (Throwable ignored) {
         }
+    }
+
+    /**
+     * 该被当成「大卡」的那一张：优先用原生认定的 focused 卡，取不到再退回「最宽的那张」。
+     *
+     * <p><b>为什么不能只用最宽的。</b>自由窗口（小窗）的任务在最近任务里也是一张宽卡，
+     * 实测宽度 1455，和「3×小卡宽」撞在一起。这时 {@code biggestTaskView()} 会返回
+     * 小窗那张（先遍历到），于是尺寸和垂直偏移全被套到错的卡上 ——
+     * 表现就是大卡悬在半空、和小卡完全不对齐。
+     */
+    private static View focusedCard(Object recents) {
+        try {
+            Object f = XposedHelpers.callMethod(recents, "getFocusedTaskView");
+            if (f instanceof View) {
+                View fv = (View) f;
+                if (fv.getVisibility() == View.VISIBLE && fv.getWidth() > 0) {
+                    return fv;
+                }
+            }
+        } catch (Throwable ignored) {
+        }
+        return biggestTaskView(recents);
     }
 
     /**
@@ -1119,7 +1261,7 @@ public final class LauncherHook {
             if (targetH <= 0) {
                 return;   // 还没量到，等下一轮
             }
-            View big = biggestTaskView(recents);
+            View big = focusedCard(recents);
             if (big == null) {
                 return;
             }
@@ -1128,28 +1270,46 @@ public final class LauncherHook {
                 return;
             }
             ViewGroup.LayoutParams lp = big.getLayoutParams();
-            if (lp == null || (lp.width == targetW && lp.height == targetH)) {
-                return;   // 已经对了
+            if (lp == null) {
+                return;
             }
-            lp.width = targetW;
-            lp.height = targetH;
-            big.setLayoutParams(lp);
-            // 高度对了还不算齐平：大卡和小卡的「垂直基准」不是同一个 ——
-            // 实测大卡比第一行小卡低 40px（大卡按自己的高度居中，小卡按两行的
-            // 整体居中）。这里直接比屏幕坐标，差多少补多少。
-            View ref = sFirstRowCard;
-            if (ref != null && ref.getWindowToken() != null) {
-                big.getLocationOnScreen(sBigLoc);
-                ref.getLocationOnScreen(sSmallLoc);
-                int delta = sSmallLoc[1] - sBigLoc[1];
-                if (Math.abs(delta) > 2) {
-                    big.setTranslationY(big.getTranslationY() + delta);
+
+            // 分两轮做，不能挤在一轮里：
+            //   第 1 轮改 LayoutParams，然后立刻 return，等这一轮布局真正跑完；
+            //   第 2 轮（尺寸已经对上了）才拿屏幕坐标补垂直偏移。
+            // 挤在一轮里的后果是 setLayoutParams 之后视图还没重新测量，
+            // getLocationOnScreen 读到的仍是旧高度的位置，算出来的偏移是错的；
+            // 而且以前把补偿写在「尺寸变化」的分支里，尺寸一旦稳定就再也不校正，
+            // 于是偏移永远停在第一次算错的那个值上 —— 表现就是「还是没齐平」。
+            if (lp.width != targetW || lp.height != targetH) {
+                lp.width = targetW;
+                lp.height = targetH;
+                big.setLayoutParams(lp);
+                if (gridDebug(big.getContext())) {
+                    XposedBridge.log("SettingsEnhance: apply big size -> "
+                            + targetW + "x" + targetH + " (twoRow=" + targetH
+                            + " smallW=" + smallW + ")");
                 }
+                return;   // 位置留到下一轮再对
             }
-            if (gridDebug(big.getContext())) {
-                XposedBridge.log("SettingsEnhance: apply big size -> "
-                        + targetW + "x" + targetH + " (twoRow=" + targetH
-                        + " smallW=" + smallW + ")");
+
+            // 尺寸已经正确，这一轮只负责把上沿对齐到第一行小卡。
+            // 大卡按自己整格居中、小卡按两行整体居中，基准本来就不同，
+            // 实测差 40px 左右，差多少补多少。
+            View ref = sFirstRowCard;
+            if (ref == null || ref == big
+                    || ref.getWindowToken() == null || big.getWindowToken() == null) {
+                return;
+            }
+            big.getLocationOnScreen(sBigLoc);
+            ref.getLocationOnScreen(sSmallLoc);
+            int delta = sSmallLoc[1] - sBigLoc[1];
+            if (Math.abs(delta) > 2) {
+                big.setTranslationY(big.getTranslationY() + delta);
+                if (gridDebug(big.getContext())) {
+                    XposedBridge.log("SettingsEnhance: align big card dy=" + delta
+                            + " -> translationY=" + big.getTranslationY());
+                }
             }
         } catch (Throwable t) {
             SafeHook.log("apply big card size: " + t);
@@ -3060,23 +3220,45 @@ public final class LauncherHook {
             // 开了「大卡对齐双小卡」时，已有大卡还不够 —— 高度也得对得上。
             // 大卡是 bind 时算的尺寸，那时 sTwoRowHeight 往往还没量出来（第一轮
             // 布局里全是小卡，量不到第二行），所以要等量到之后再补一次。
-            // 补完 hookBigCardSize 会把 LayoutParams 写成精确值，下一帧 getHeight()
-            // 就等于 targetH，这里自然停手。
+            //
+            // 注意：这里**绝对不能**调 updateTaskSize()。那个方法会按原生公式
+            // 重写 LayoutParams，把 applyBigCardSize 刚写进去的目标尺寸撤销，
+            // 于是每 32ms 一次「改大 → 改回 → 改大」，永远收敛不了，看起来
+            // 就是「没齐平」+ 多任务进场发卡。只请求布局，尺寸交给
+            // applyBigCardSize 在下一轮处理。
             if (biggest != null && Config.bigCardTall && sTwoRowHeight > 0
                     && Math.abs(biggest.getHeight() - sTwoRowHeight) > 8) {
-                sHealStamp = now;
-                try {
-                    XposedHelpers.callMethod(biggest, "updateTaskSize");
-                } catch (Throwable ignored) {
+                ViewGroup.LayoutParams blp = biggest.getLayoutParams();
+                boolean lpAlreadyRight = blp != null
+                        && Math.abs(blp.height - sTwoRowHeight) <= 8;
+                if (lpAlreadyRight) {
+                    // LP 已经写对了、只是还没重新测量，催一次布局就够。
+                    // LP 还不对时什么都不做，等 applyBigCardSize 写。
+                    sHealStamp = now;
+                    view.requestLayout();
                 }
-                view.requestLayout();
                 return;
             }
-            if (biggest == null || biggest.getWidth() >= small * 1.25f) {
-                return;   // 已经有真正的大卡了，不用管
+            if (biggest == null) {
+                return;
             }
-            // 这一帧还没有大卡：说明有张卡该大没大。把每张卡都重算一次尺寸
-            // （isFocusedTask() 会自己挑出该大的那张）。
+            // 「有没有大卡」要按 LayoutParams 判，不能按 getWidth() 判。
+            // applyBigCardSize 刚把 LP 写成大卡尺寸时，视图还没重新测量，
+            // getWidth() 仍是小卡宽；按它判会误以为「没有大卡」，
+            // 于是调 updateTaskSize() 把刚写好的 LP 撤销 —— 又是一次拉锯。
+            ViewGroup.LayoutParams blp0 = biggest.getLayoutParams();
+            boolean lpIsBig = blp0 != null && blp0.width >= small * 1.25f;            if (lpIsBig || biggest.getWidth() >= small * 1.25f) {
+                // 尺寸已经由 applyBigCardSize 接管，这里只负责催布局，不再重算尺寸
+                if (biggest.getWidth() < small * 1.25f) {
+                    sHealStamp = now;
+                    view.requestLayout();
+                }
+                return;
+            }
+            // 这一帧确实一张大卡都没有（LP 和实测都是小卡）：
+            // 把每张卡都重算一次尺寸，isFocusedTask() 会自己挑出该大的那张。
+            // 这一步不能省 —— 它是「该大的卡没长大」的唯一补救。
+            // 长大之后 applyBigCardSize 会在下一轮把尺寸改成 3 倍宽 / 两行高。
             sHealStamp = now;
             boolean healed = false;
             for (int i = 0; i < count; i++) {
@@ -3376,6 +3558,7 @@ public final class LauncherHook {
                                         measureGridRowGap(rv);
                                         applyBigCardSize(rv);
                                         repairGridProgress(rv);
+                                        alignActionsBar(rv);
                                         selfHealFocusedSize(rv);
                                         return;
                                     }
@@ -3414,6 +3597,7 @@ public final class LauncherHook {
                                     measureGridRowGap(rv);
                                     applyBigCardSize(rv);
                                     repairGridProgress(rv);
+                                    alignActionsBar(rv);
                                     if (ts != null) ts[3] = android.os.SystemClock.uptimeMillis();
                                     applyNativeClearAll(rv, true);
                                     if (ts != null) ts[4] = android.os.SystemClock.uptimeMillis();
@@ -3579,12 +3763,18 @@ public final class LauncherHook {
                 iconH = b.height();
             }
             if (iconW <= 0 || iconH <= 0) {
-                icon = null;   // 尺寸拿不到，就当没有图标，只画文字
-                iconW = 0;
-                iconH = 0;
+                icon = null;
             }
         }
-        int gap = icon == null ? 0 : dp(v.getContext(), 24);
+        // 本 ROM 的 ic_empty_recents 是个全透明占位矢量（唯一 path 的
+        // fillColor 是 #00000000，也没有 stroke），画出来什么都没有 ——
+        // 所以就算拿到了 drawable 也要判一下是不是「空图」，是的话改用自绘。
+        boolean needFallback = icon == null || emptyIconBlank(icon, iconW, iconH);
+        if (needFallback) {
+            iconW = dp(v.getContext(), 92);
+            iconH = dp(v.getContext(), 80);
+        }
+        int gap = dp(v.getContext(), 24);
         int textH = text.getHeight();
         int textW = 0;
         try {
@@ -3598,14 +3788,93 @@ public final class LauncherHook {
         canvas.save();
         // canvas 已经被 PagedView 平移过，抵掉才和视图坐标对齐
         canvas.translate(-v.getScrollX(), 0f);
-        if (icon != null) {
-            int left = cx - iconW / 2;
-            icon.setBounds(left, top, left + iconW, top + iconH);
+        int iconLeft = cx - iconW / 2;
+        if (!needFallback) {
+            icon.setBounds(iconLeft, top, iconLeft + iconW, top + iconH);
             icon.draw(canvas);
+        } else {
+            drawFallbackEmptyIcon(canvas, iconLeft, top, iconW, iconH,
+                    (text.getPaint().getColor() & 0x00FFFFFF) | 0x55000000);
         }
         canvas.translate(cx - textW / 2f, top + iconH + gap);
         text.draw(canvas);
         canvas.restore();
+    }
+
+    /** {@link #emptyIconBlank} 的缓存：-1 未知、0 有内容、1 全透明。 */
+    private static volatile int sEmptyIconBlank = -1;
+
+    /**
+     * 判断一个 drawable 画出来是不是「什么都没有」。
+     *
+     * <p>做法是把它画到 8×8 的位图上数非透明像素。只做一次并缓存 ——
+     * 空状态是静止画面，这点开销可以忽略，但每帧重算就没必要了。
+     *
+     * <p>判不出来（异常）时返回 false，也就是「当它不空」，宁可少改也不乱改。
+     */
+    private static boolean emptyIconBlank(android.graphics.drawable.Drawable icon,
+            int w, int h) {
+        if (sEmptyIconBlank >= 0) {
+            return sEmptyIconBlank == 1;
+        }
+        try {
+            int tw = 8;
+            int th = 8;
+            android.graphics.Bitmap bmp = android.graphics.Bitmap.createBitmap(
+                    tw, th, android.graphics.Bitmap.Config.ARGB_8888);
+            android.graphics.Canvas c = new android.graphics.Canvas(bmp);
+            android.graphics.Rect old = icon.copyBounds();
+            icon.setBounds(0, 0, tw, th);
+            icon.draw(c);
+            icon.setBounds(old);
+            boolean blank = true;
+            for (int y = 0; y < th && blank; y++) {
+                for (int x = 0; x < tw; x++) {
+                    if ((bmp.getPixel(x, y) >>> 24) != 0) {
+                        blank = false;
+                        break;
+                    }
+                }
+            }
+            bmp.recycle();
+            sEmptyIconBlank = blank ? 1 : 0;
+            return blank;
+        } catch (Throwable t) {
+            sEmptyIconBlank = 0;
+            return false;
+        }
+    }
+
+    /**
+     * 自绘空状态图标：三张竖着的卡片，中间一张最高、左右两张略矮。
+     *
+     * <p>比例直接照搬原生 {@code ic_empty_recents} 的 pathData（viewport 92×80）：
+     * 左卡 x 0~20 / y 6~76，中卡 x 24~68 / y 0~80，右卡 x 72~92 / y 6~76。
+     * 那张图在本 ROM 里被挖成了全透明，所以这里用同样的几何形状自己画一遍。
+     */
+    private static void drawFallbackEmptyIcon(android.graphics.Canvas canvas,
+            int left, int top, int w, int h, int color) {
+        if (w <= 0 || h <= 0) {
+            return;
+        }
+        android.graphics.Paint p = new android.graphics.Paint(
+                android.graphics.Paint.ANTI_ALIAS_FLAG);
+        p.setStyle(android.graphics.Paint.Style.FILL);
+        p.setColor(color);
+        float sx = w / 92f;
+        float sy = h / 80f;
+        float radius = 2.5f * sx;
+        float baseX = left;
+        float baseY = top;
+        // 左卡 0~20 / 6~76
+        canvas.drawRoundRect(baseX, baseY + 6 * sy, baseX + 20 * sx, baseY + 76 * sy,
+                radius, radius, p);
+        // 右卡 72~92 / 6~76
+        canvas.drawRoundRect(baseX + 72 * sx, baseY + 6 * sy, baseX + 92 * sx,
+                baseY + 76 * sy, radius, radius, p);
+        // 中卡 24~68 / 0~80
+        canvas.drawRoundRect(baseX + 24 * sx, baseY, baseX + 68 * sx, baseY + 80 * sy,
+                radius, radius, p);
     }
 
     private static String gridSnapshot(Object rv) {
@@ -4647,6 +4916,247 @@ public final class LauncherHook {
         } catch (Throwable t) {
             XposedBridge.log("SettingsEnhance: recents launch hook failed: " + t);
         }
+    }
+
+    // ===================== 小窗置顶：回桌面后把小窗提回最前 =====================
+
+    /** {@code WindowConfiguration.WINDOWING_MODE_FREEFORM}。 */
+    private static final int WM_FREEFORM = 5;
+
+    /** 桌面切回来之后等多久再提小窗：盖住原生那一下层级变化，又不至于让用户察觉延迟。 */
+    private static final long ONTOP_DELAY_MS = 320L;
+
+    /** 同一个任务两次提回的最小间隔，防止连按主页时来回抢。 */
+    private static final long ONTOP_MIN_GAP_MS = 1200L;
+
+    /** 上一次提回的是哪个任务、什么时候提的。 */
+    private static volatile int sOntopTaskId = -1;
+    private static volatile long sOntopStamp;
+
+    /**
+     * 「小窗置顶」：按主页键回到桌面后，把刚用过的那个自由窗口重新提到最前。
+     *
+     * <p><b>为什么需要这个。</b>系统的层级规则是「谁获得焦点谁在上面」。按主页键时
+     * 桌面根任务被提到最前并拿到焦点，自由窗口随即被置 {@code visible=false}
+     * （任务本身还在，只是不显示）——真机实测三次都是这个结果。
+     * 系统里真正「永远浮着」的只有画中画和系统级悬浮窗，自由窗口不在其列。
+     *
+     * <p><b>怎么判断「该提回哪一个」。</b>不猜、不轮询：桌面 {@code onResume} 之后问系统
+     * 要一次任务列表（按最近使用排序），跳过桌面自己，取第一个别的任务——
+     * 那正是「用户刚才待着的那个」。只有它是自由窗口时才提回，
+     * 所以「从全屏应用按主页回桌面」不会被误触发。
+     *
+     * <p><b>已知局限。</b>提回之后小窗重新拿到焦点；用户点桌面空白处时桌面会再次升到最前，
+     * 小窗还是会被压下去。这是「焦点决定层级」的必然结果，在桌面进程里绕不过去。
+     */
+    private static void hookFreeformOnTop(ClassLoader cl) {
+        Class<?> home = XposedHelpers.findClassIfExists(CLS_HOME, cl);
+        if (home == null) {
+            XposedBridge.log("SettingsEnhance: freeform ontop: LauncherActivity not found");
+            return;
+        }
+        Class<?> decl = declaringClass(home, "onResume");
+        if (decl == null) {
+            XposedBridge.log("SettingsEnhance: freeform ontop: onResume not found");
+            return;
+        }
+        try {
+            XposedHelpers.findAndHookMethod(decl, "onResume", new SafeHook() {
+                @Override
+                protected void safeAfter(MethodHookParam param) {
+                    try {
+                        if (!(param.thisObject instanceof Activity)) {
+                            return;
+                        }
+                        Activity act = (Activity) param.thisObject;
+                        // onResume 很可能挂在 Activity 上，那样进程里所有 Activity 都会走到；
+                        // 只认桌面自己，别的页面一律放过。
+                        if (!CLS_HOME.equals(act.getClass().getName())) {
+                            return;
+                        }
+                        // 每次现读镜像值：用户可能刚在设置页关掉这个开关
+                        if (!Config.sysBool(act, "se_freeform_ontop", false)) {
+                            return;
+                        }
+                        // 等桌面切换动画走完、任务可见性稳定下来再动手，
+                        // 否则会被系统紧接着那一下「把桌面提到最前」覆盖掉。
+                        new Handler(Looper.getMainLooper()).postDelayed(new Runnable() {
+                            @Override
+                            public void run() {
+                                raiseRecentFreeform(act);
+                            }
+                        }, ONTOP_DELAY_MS);
+                    } catch (Throwable t) {
+                        XposedBridge.log("SettingsEnhance: freeform ontop resume: " + t);
+                    }
+                }
+            });
+            XposedBridge.log("SettingsEnhance: freeform ontop hooked via " + decl.getName());
+        } catch (Throwable t) {
+            XposedBridge.log("SettingsEnhance: freeform ontop hook failed: " + t);
+        }
+    }
+
+    private static void raiseRecentFreeform(Context ctx) {
+        try {
+            List<?> tasks = recentTaskList();
+            if (tasks == null || tasks.isEmpty()) {
+                return;
+            }
+            // 找「最靠前的那个自由窗口任务」。
+            //
+            // 不能只取第一个非桌面任务再判断它是不是小窗：实测从全屏应用回桌面时，
+            // 列表第一个非桌面任务是那个全屏应用（比如微信），小窗排在它后面，
+            // 一眼看过去就是「没有小窗」，提回永远不触发。
+            // 所以这里跳过所有非 freeform 的任务，只认窗口模式。
+            Object prev = null;
+            for (int i = 0; i < tasks.size(); i++) {
+                Object t = tasks.get(i);
+                if (t == null) {
+                    continue;
+                }
+                String p = basePackageOf(t);
+                if (p != null && (PKG.equals(p) || p.equals(ctx.getPackageName()))) {
+                    continue;   // 桌面自己
+                }
+                if (windowingModeOf(t) != WM_FREEFORM) {
+                    continue;   // 全屏 / 分屏任务，不是小窗
+                }
+                prev = t;
+                break;
+            }
+            if (prev == null) {
+                return;
+            }
+            String pkg = basePackageOf(prev);
+            int id = recentTaskIdOf(prev);
+            if (id < 0) {
+                return;
+            }
+            long now = SystemClock.uptimeMillis();
+            if (id == sOntopTaskId && now - sOntopStamp < ONTOP_MIN_GAP_MS) {
+                return;
+            }
+            sOntopTaskId = id;
+            sOntopStamp = now;
+            boolean ok = bringTaskToFront(ctx, id);
+            XposedBridge.log("SettingsEnhance: freeform ontop raise #" + id
+                    + " (" + pkg + ") ok=" + ok);
+        } catch (Throwable t) {
+            XposedBridge.log("SettingsEnhance: freeform ontop raise: " + t);
+        }
+    }
+
+    /** 把任务提到最前。先走最近任务通道（保留窗口模式），失败再退回 moveTaskToFront。 */
+    private static boolean bringTaskToFront(Context ctx, int taskId) {
+        try {
+            android.app.ActivityOptions opts = android.app.ActivityOptions.makeBasic();
+            XposedHelpers.callMethod(opts, "setLaunchWindowingMode", WM_FREEFORM);
+            Class<?> atmClass = XposedHelpers.findClass("android.app.ActivityTaskManager", null);
+            Object atm = XposedHelpers.callStaticMethod(atmClass, "getService");
+            Object r = XposedHelpers.callMethod(atm, "startActivityFromRecents",
+                    taskId, opts.toBundle());
+            if (!(r instanceof Integer) || (Integer) r == 0) {
+                return true;   // START_SUCCESS
+            }
+            XposedBridge.log("SettingsEnhance: ontop startFromRecents r=" + r);
+        } catch (Throwable t) {
+            XposedBridge.log("SettingsEnhance: ontop startFromRecents: " + t);
+        }
+        try {
+            ActivityManager am = (ActivityManager) ctx.getSystemService(Context.ACTIVITY_SERVICE);
+            am.moveTaskToFront(taskId, 0);
+            return true;
+        } catch (Throwable t) {
+            XposedBridge.log("SettingsEnhance: ontop moveTaskToFront: " + t);
+            return false;
+        }
+    }
+
+    /** 拿一份按最近使用排序的任务列表；签名在 Android 12 上有几种变体，逐个试。 */
+    private static List<?> recentTaskList() {
+        try {
+            Class<?> atmClass = XposedHelpers.findClass("android.app.ActivityTaskManager", null);
+            Object atm = XposedHelpers.callStaticMethod(atmClass, "getService");
+            // Android 12 实测是 3 个参数（int, boolean, boolean），先试它，
+            // 免得每次都要靠 NoSuchMethodException 兜一圈。
+            String[][] variants = {
+                    {"int", "boolean", "boolean"},
+                    {"int", "boolean", "boolean", "int"},
+                    {"int"},
+            };
+            for (String[] sig : variants) {
+                try {
+                    Class<?>[] types = new Class<?>[sig.length];
+                    Object[] args = new Object[sig.length];
+                    for (int i = 0; i < sig.length; i++) {
+                        if ("int".equals(sig[i])) {
+                            types[i] = int.class;
+                            args[i] = (i == 0) ? 12 : 0;   // maxNum=12，displayId=0
+                        } else {
+                            types[i] = boolean.class;
+                            args[i] = Boolean.FALSE;
+                        }
+                    }
+                    java.lang.reflect.Method m = atm.getClass().getMethod("getTasks", types);
+                    m.setAccessible(true);
+                    Object r = m.invoke(atm, args);
+                    if (r instanceof List && !((List<?>) r).isEmpty()) {
+                        return (List<?>) r;
+                    }
+                } catch (Throwable ignored) {
+                    // 这套签名不存在（Android 12 是 3 个参数），换下一套
+                }
+            }
+        } catch (Throwable t) {
+            XposedBridge.log("SettingsEnhance: ontop getTasks: " + t);
+        }
+        return null;
+    }
+
+    /** 从 {@code ActivityManager.RecentTaskInfo} 里读窗口模式。 */
+    private static int windowingModeOf(Object recentTask) {
+        try {
+            Object cfg = XposedHelpers.getObjectField(recentTask, "configuration");
+            if (cfg == null) {
+                return -1;
+            }
+            Object winCfg = XposedHelpers.getObjectField(cfg, "windowConfiguration");
+            if (winCfg == null) {
+                return -1;
+            }
+            return (Integer) XposedHelpers.callMethod(winCfg, "getWindowingMode");
+        } catch (Throwable t) {
+            return -1;
+        }
+    }
+
+    /** 从 {@code ActivityManager.RecentTaskInfo} 里读任务 id。 */
+    private static int recentTaskIdOf(Object recentTask) {
+        try {
+            return XposedHelpers.getIntField(recentTask, "taskId");
+        } catch (Throwable ignored) {
+        }
+        try {
+            return XposedHelpers.getIntField(recentTask, "id");
+        } catch (Throwable ignored) {
+        }
+        return -1;
+    }
+
+    /** 从 {@code ActivityManager.RecentTaskInfo} 里读根 Intent 的包名。 */
+    private static String basePackageOf(Object recentTask) {
+        try {
+            Object intent = XposedHelpers.getObjectField(recentTask, "baseIntent");
+            if (intent instanceof android.content.Intent) {
+                android.content.ComponentName cn = ((android.content.Intent) intent).getComponent();
+                if (cn != null) {
+                    return cn.getPackageName();
+                }
+            }
+        } catch (Throwable ignored) {
+        }
+        return null;
     }
 
     private static Context appContext() {

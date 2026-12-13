@@ -679,6 +679,23 @@ public class MainActivity extends Activity {
         addPercentRow(card, "窗口宽度", Config.KEY_FREEFORM_W, Config.freeformW, 70);
         addPercentRow(card, "窗口高度", Config.KEY_FREEFORM_H, Config.freeformH, 70);
 
+        addDivider(card);
+        addSwitch(card, "小窗置顶",
+                "开：按主页键回到桌面后，刚用过的那个小窗会自动浮回最上层，"
+                        + "不会被桌面盖住。关：按主页键小窗就被桌面盖住（系统原生表现）。\n\n"
+                        + "注意：系统的层级规则是「谁获得焦点谁在上面」，所以你点桌面空白处时，"
+                        + "桌面会重新升到最前，小窗还是会被压下去——这一点绕不过去",
+                Config.KEY_FREEFORM_ONTOP);
+
+        addDivider(card);
+        addSwitch(card, "导航栏透明",
+                "开：三键导航栏背景永远透明，露出下面的桌面壁纸。"
+                        + "有小窗或分屏浮在桌面上时，底部也不会变成一条黑边。\n\n"
+                        + "关：交给系统自己判断——只有全屏应用时才透壁纸，"
+                        + "小窗/分屏时系统会退回不透明背景（纯黑）。\n\n"
+                        + "这项改的是系统界面进程里的导航栏背景，需要重启系统界面生效",
+                Config.KEY_NAVBAR_TRANSPARENT);
+
         container.addView(newHint("这项改的是系统全局开关（enable_freeform_support + "
                 + "force_resizable_activities），由「系统界面」进程写入。"
                 + "改完需要重启一次系统界面或整机重启才生效：\n\n"
@@ -1188,6 +1205,7 @@ public class MainActivity extends Activity {
                 || Config.KEY_NATIVE_LAUNCHER.equals(key)
                 || Config.KEY_LOS_ALIGN.equals(key)
                 || Config.KEY_EMPTY_ICON.equals(key)
+                || Config.KEY_NAVBAR_TRANSPARENT.equals(key)
                 || Config.KEY_DEEP_RECOLOR.equals(key);
         boolean fromPrefs = prefs.contains(key) ? prefs.getBoolean(key, fallback) : fallback;
         String sysKey = Config.sysKeyOf(key);
