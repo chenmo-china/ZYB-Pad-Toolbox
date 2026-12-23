@@ -39,7 +39,9 @@ import android.widget.Switch;
 import android.widget.TextView;
 import android.widget.Toast;
 
+import java.util.ArrayList;
 import java.util.HashMap;
+import java.util.List;
 
 /**
  * 设置主界面。
@@ -53,7 +55,7 @@ import java.util.HashMap;
 public class MainActivity extends Activity {
 
     /** 应用显示名，和 res/values/strings.xml 的 app_name 保持一致。 */
-    private static final String APP_NAME = "玩机工具箱";
+    private static final String APP_NAME = "玩机工具箱 Pro";
 
     /** 心跳视为「刚注入」的有效期。 */
     private static final long HB_FRESH = 5 * 60 * 1000L;
@@ -84,6 +86,15 @@ public class MainActivity extends Activity {
     /** 互斥联动时置 true，避免来回触发写两遍。 */
     private boolean sLinking;
 
+    /** 宽屏（双栏）模式下右侧内容区的标题与内容容器。 */
+    private TextView contentTitle;
+    private LinearLayout contentBody;
+    /** 宽屏侧边栏的分类条目与其标题，选中态高亮用。 */
+    private final List<View> sidebarItems = new ArrayList<>();
+    private final List<TextView> sidebarLabels = new ArrayList<>();
+    /** 宽屏侧边栏当前选中的分类下标；-1 = 无（Intent 项不高亮）。 */
+    private int sidebarSelected = -1;
+
     /** 二级页内容构建器。 */
     private interface Page {
         void build(LinearLayout container);
@@ -103,6 +114,13 @@ public class MainActivity extends Activity {
                 View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR
                         | View.SYSTEM_UI_FLAG_LIGHT_NAVIGATION_BAR);
 
+        if (useWideLayout()) {
+            // 平板 / 宽窗口：左侧分类侧边栏常驻，右侧直接显示内容，不再点卡片进二级页
+            buildWideShell();
+            return;
+        }
+
+        // 窄窗口（浮动窗口等）：退回「一级分类卡片 → 二级页」的单栏导航
         scroll = new ScrollView(this);
         scroll.setBackgroundColor(BG);
         scroll.setFillViewport(true);
@@ -114,6 +132,11 @@ public class MainActivity extends Activity {
         setContentView(scroll);
 
         showHome();
+    }
+
+    /** 双栏（侧边栏）模式的门槛：内容宽度够放 224dp 侧边栏才用。 */
+    private boolean useWideLayout() {
+        return getResources().getConfiguration().screenWidthDp >= 600;
     }
 
     @Override
@@ -141,58 +164,14 @@ public class MainActivity extends Activity {
         buildHeader();
         buildStatusCard();
 
-        addFolder("设置界面", "原生主页 · 单栏 · 透明背景 · 隐藏入口",
-                "ic_cat_settings", new Page() {
-                    @Override
-                    public void build(LinearLayout container) {
-                        buildSettingsPage(container);
-                    }
-                });
-        addFolder("锁屏", "状态栏 · 通知 · 重排 · 双行时钟",
-                "ic_cat_lock", new Page() {
-                    @Override
-                    public void build(LinearLayout container) {
-                        buildLockPage(container);
-                    }
-                });
-        addFolder("快捷设置面板", "分页圆点 · 圆点位置 · 锁屏点铅笔",
-                "ic_cat_qs", new Page() {
-                    @Override
-                    public void build(LinearLayout container) {
-                        buildQsPage(container);
-                    }
-                });
-        addFolder("桌面", "原生多任务 · 原生桌面界面",
-                "ic_cat_launcher", new Page() {
-                    @Override
-                    public void build(LinearLayout container) {
-                        buildLauncherPage(container);
-                    }
-                });
-        addFolder("窗口", "自由窗口 · 浮动窗口模式",
-                "ic_cat_launcher", new Page() {
-                    @Override
-                    public void build(LinearLayout container) {
-                        buildWindowPage(container);
-                    }
-                });
-        addFolder("动画", "打开应用 · 打开多任务 · 分屏 · 倍率",
-                "ic_cat_launcher", new Page() {
-                    @Override
-                    public void build(LinearLayout container) {
-                        buildAnimPage(container);
-                    }
-                });
-        // 竖屏设置是独立 Activity：那一页要的是原生设置的观感，卡片样式套不进去
-        addFolder("竖屏设置", "关闭 · 智能跟随 · 强制竖屏",
-                "ic_cat_portrait", new Intent(this, PortraitActivity.class));
-        addFolder("关于", "作者 · 致谢 · 开源许可",
-                "ic_cat_about", new Page() {
-                    @Override
-                    public void build(LinearLayout container) {
-                        buildAboutPage(container);
-                    }
-                });
+        // 分类列表（与宽屏侧边栏共用同一份数据，见 categories()）
+        for (Category cat : categories()) {
+            if (cat.page != null) {
+                addFolder(cat.title, cat.desc, cat.icon, cat.page);
+            } else {
+                addFolder(cat.title, cat.desc, cat.icon, cat.intent);
+            }
+        }
 
         buildActions();
     }
@@ -231,6 +210,296 @@ public class MainActivity extends Activity {
         root.addView(bar, matchWc());
 
         page.build(root);
+    }
+
+    // ============================ 宽屏双栏（侧边栏） ============================
+
+    /** 一个分类：要么是右侧内容页（{@link Page}），要么跳独立 Activity（{@link Intent}）。 */
+    private static final class Category {
+        final String title;
+        final String desc;
+        final String icon;
+        final Page page;
+        final Intent intent;
+
+        Category(String title, String desc, String icon, Page page, Intent intent) {
+            this.title = title;
+            this.desc = desc;
+            this.icon = icon;
+            this.page = page;
+            this.intent = intent;
+        }
+    }
+
+    /** 全部分类（窄屏卡片与宽屏侧边栏共用同一份数据）。 */
+    private Category[] categories() {
+        return new Category[]{
+                new Category("设置界面", "原生主页 · 单栏 · 透明背景 · 隐藏入口",
+                        "ic_cat_settings", new Page() {
+                            @Override
+                            public void build(LinearLayout container) {
+                                buildSettingsPage(container);
+                            }
+                        }, null),
+                new Category("锁屏", "状态栏 · 通知 · 重排 · 双行时钟",
+                        "ic_cat_lock", new Page() {
+                            @Override
+                            public void build(LinearLayout container) {
+                                buildLockPage(container);
+                            }
+                        }, null),
+                new Category("快捷设置面板", "分页圆点 · 圆点位置 · 锁屏点铅笔",
+                        "ic_cat_qs", new Page() {
+                            @Override
+                            public void build(LinearLayout container) {
+                                buildQsPage(container);
+                            }
+                        }, null),
+                new Category("桌面", "原生多任务 · 原生桌面界面",
+                        "ic_cat_launcher", new Page() {
+                            @Override
+                            public void build(LinearLayout container) {
+                                buildLauncherPage(container);
+                            }
+                        }, null),
+                new Category("窗口", "自由窗口 · 浮动窗口模式",
+                        "ic_cat_launcher", new Page() {
+                            @Override
+                            public void build(LinearLayout container) {
+                                buildWindowPage(container);
+                            }
+                        }, null),
+                new Category("动画", "打开应用 · 打开多任务 · 分屏 · 倍率",
+                        "ic_cat_launcher", new Page() {
+                            @Override
+                            public void build(LinearLayout container) {
+                                buildAnimPage(container);
+                            }
+                        }, null),
+                // 竖屏设置是独立 Activity：那一页要的是原生设置的观感，卡片样式套不进去
+                new Category("竖屏设置", "关闭 · 智能跟随 · 强制竖屏",
+                        "ic_cat_portrait", null,
+                        new Intent(this, PortraitActivity.class)),
+                new Category("关于", "作者 · 致谢 · 开源许可",
+                        "ic_cat_about", new Page() {
+                            @Override
+                            public void build(LinearLayout container) {
+                                buildAboutPage(container);
+                            }
+                        }, null),
+        };
+    }
+
+    /**
+     * 宽屏双栏：左侧 224dp 分类侧边栏常驻，右侧直接铺当前分类的内容。
+     *
+     * <p>和窄屏的「一级卡片 → 二级页」是同一份分类数据（{@link #categories()}），
+     * 只是导航方式不同：侧边栏点一下就换右侧内容，没有「进入 / 返回」的层级。
+     */
+    private void buildWideShell() {
+        LinearLayout outer = new LinearLayout(this);
+        outer.setOrientation(LinearLayout.HORIZONTAL);
+        outer.setPadding(dp(12), dp(12), dp(12), dp(12));
+        outer.setBackgroundColor(BG);
+
+        // ---- 左侧边栏 ----
+        LinearLayout sidebar = new LinearLayout(this);
+        sidebar.setOrientation(LinearLayout.VERTICAL);
+        GradientDrawable sbBg = new GradientDrawable();
+        sbBg.setCornerRadius(dp(20));
+        sbBg.setColor(CARD);
+        sidebar.setBackground(sbBg);
+        sidebar.setPadding(dp(10), dp(14), dp(10), dp(12));
+        outer.addView(sidebar, new LinearLayout.LayoutParams(
+                dp(224), LinearLayout.LayoutParams.MATCH_PARENT));
+
+        // 顶部小头：应用图标 + 名称 + 版本
+        LinearLayout head = new LinearLayout(this);
+        head.setOrientation(LinearLayout.HORIZONTAL);
+        head.setGravity(android.view.Gravity.CENTER_VERTICAL);
+        head.setPadding(dp(8), 0, dp(8), dp(14));
+        ImageView appIv = new ImageView(this);
+        Drawable appD = appIcon();
+        if (appD != null) {
+            appIv.setImageDrawable(appD);
+        }
+        head.addView(appIv, new LinearLayout.LayoutParams(dp(30), dp(30)));
+        LinearLayout headTexts = new LinearLayout(this);
+        headTexts.setOrientation(LinearLayout.VERTICAL);
+        LinearLayout.LayoutParams htLp =
+                new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f);
+        htLp.leftMargin = dp(10);
+        head.addView(headTexts, htLp);
+        TextView appName = new TextView(this);
+        appName.setText(APP_NAME);
+        appName.setTextSize(15);
+        appName.setTypeface(null, android.graphics.Typeface.BOLD);
+        appName.setTextColor(TEXT);
+        headTexts.addView(appName);
+        TextView appVer = new TextView(this);
+        appVer.setText("v" + BuildInfo.VERSION + " · LSPosed 模块");
+        appVer.setTextSize(11);
+        appVer.setTextColor(SUB);
+        appVer.setPadding(0, dp(2), 0, 0);
+        headTexts.addView(appVer);
+        sidebar.addView(head);
+
+        // 分类条目
+        Category[] cats = categories();
+        for (int i = 0; i < cats.length; i++) {
+            sidebar.addView(sidebarItem(cats[i], i));
+        }
+
+        // 弹性空白 + 底部状态小卡
+        sidebar.addView(new View(this),
+                new LinearLayout.LayoutParams(1, 0, 1f));
+        buildWideStatus(sidebar);
+
+        // ---- 右侧内容区 ----
+        LinearLayout contentWrap = new LinearLayout(this);
+        contentWrap.setOrientation(LinearLayout.VERTICAL);
+        LinearLayout.LayoutParams cwLp = new LinearLayout.LayoutParams(
+                0, LinearLayout.LayoutParams.MATCH_PARENT, 1f);
+        cwLp.leftMargin = dp(12);
+        outer.addView(contentWrap, cwLp);
+
+        // 顶栏：当前分类标题 + 快捷操作胶囊
+        LinearLayout bar = new LinearLayout(this);
+        bar.setOrientation(LinearLayout.HORIZONTAL);
+        bar.setGravity(android.view.Gravity.CENTER_VERTICAL);
+        bar.setPadding(dp(6), dp(2), 0, dp(10));
+        contentTitle = new TextView(this);
+        contentTitle.setTextSize(21);
+        contentTitle.setTypeface(null, android.graphics.Typeface.BOLD);
+        contentTitle.setTextColor(TEXT);
+        bar.addView(contentTitle, new LinearLayout.LayoutParams(
+                0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
+        bar.addView(quickPillsScroll(), new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT));
+        contentWrap.addView(bar, matchWc());
+
+        ScrollView sv = new ScrollView(this);
+        sv.setBackgroundColor(BG);
+        sv.setFillViewport(true);
+        contentBody = new LinearLayout(this);
+        contentBody.setOrientation(LinearLayout.VERTICAL);
+        contentBody.setPadding(0, 0, dp(4), dp(24));
+        sv.addView(contentBody, new ScrollView.LayoutParams(
+                ScrollView.LayoutParams.MATCH_PARENT, ScrollView.LayoutParams.WRAP_CONTENT));
+        contentWrap.addView(sv, new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f));
+
+        setContentView(outer);
+        selectCategory(0);
+    }
+
+    /** 侧边栏里的一行分类：图标 + 标题，选中态用 accentSoft 圆角底。 */
+    private View sidebarItem(final Category cat, final int index) {
+        final LinearLayout item = new LinearLayout(this);
+        item.setOrientation(LinearLayout.HORIZONTAL);
+        item.setGravity(android.view.Gravity.CENTER_VERTICAL);
+        item.setPadding(dp(10), dp(10), dp(10), dp(10));
+        item.setClickable(true);
+        item.setFocusable(true);
+
+        ImageView icon = new ImageView(this);
+        Drawable d = drawableByName(cat.icon);
+        if (d != null) {
+            icon.setImageDrawable(d);
+        }
+        item.addView(icon, new LinearLayout.LayoutParams(dp(20), dp(20)));
+
+        TextView label = new TextView(this);
+        label.setText(cat.title);
+        label.setTextSize(15);
+        label.setTextColor(TEXT);
+        LinearLayout.LayoutParams labelLp = new LinearLayout.LayoutParams(
+                0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f);
+        labelLp.leftMargin = dp(10);
+        item.addView(label, labelLp);
+
+        item.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                if (cat.intent != null) {
+                    // 独立 Activity 项：只负责打开，不高亮、不换右侧内容
+                    startActivity(cat.intent);
+                    return;
+                }
+                selectCategory(index);
+            }
+        });
+
+        sidebarItems.add(item);
+        sidebarLabels.add(label);
+        LinearLayout.LayoutParams lp = matchWc();
+        lp.topMargin = dp(2);
+        item.setLayoutParams(lp);
+        return item;
+    }
+
+    /** 切换右侧内容页，并同步侧边栏高亮。 */
+    private void selectCategory(int index) {
+        Category[] cats = categories();
+        if (index < 0 || index >= cats.length || cats[index].page == null) {
+            return;
+        }
+        sidebarSelected = index;
+        contentTitle.setText(cats[index].title);
+        contentBody.removeAllViews();
+        sSwitches.clear();
+        cats[index].page.build(contentBody);
+
+        for (int i = 0; i < sidebarItems.size(); i++) {
+            boolean sel = (i == index);
+            GradientDrawable bg = new GradientDrawable();
+            bg.setCornerRadius(dp(12));
+            bg.setColor(sel ? accentSoft : 0x00000000);
+            sidebarItems.get(i).setBackground(bg);
+            TextView label = sidebarLabels.get(i);
+            label.setTextColor(sel ? accentDeep : TEXT);
+            label.setTypeface(null, sel
+                    ? android.graphics.Typeface.BOLD : android.graphics.Typeface.NORMAL);
+        }
+    }
+
+    /** 侧边栏底部的紧凑状态行（和首页状态卡同一套判定，只是尺寸收窄）。 */
+    private void buildWideStatus(LinearLayout sidebar) {
+        boolean self = isModuleActive();
+        long settingsTs = StatusStore.sSettingsTs;
+        long systemuiTs = StatusStore.sSystemuiTs;
+        boolean anyHeartbeat = settingsTs > 0 || systemuiTs > 0;
+        boolean active = self || fresh(settingsTs) || fresh(systemuiTs) || anyHeartbeat;
+
+        LinearLayout row = new LinearLayout(this);
+        row.setOrientation(LinearLayout.HORIZONTAL);
+        row.setGravity(android.view.Gravity.CENTER_VERTICAL);
+        row.setPadding(dp(10), dp(10), dp(10), dp(6));
+        GradientDrawable bg = new GradientDrawable();
+        bg.setCornerRadius(dp(12));
+        bg.setColor(active ? accentSoft : 0xFFFDECEC);
+        row.setBackground(bg);
+
+        View dot = new View(this);
+        GradientDrawable dotBg = new GradientDrawable();
+        dotBg.setColor(active ? accent : 0xFFEF4444);
+        dotBg.setCornerRadius(dp(5));
+        dot.setBackground(dotBg);
+        row.addView(dot, new LinearLayout.LayoutParams(dp(10), dp(10)));
+
+        TextView t = new TextView(this);
+        t.setText(active ? "模块运行中" : "模块未激活");
+        t.setTextSize(12);
+        t.setTypeface(null, android.graphics.Typeface.BOLD);
+        t.setTextColor(active ? accentDeep : 0xFF991B1B);
+        LinearLayout.LayoutParams tLp = new LinearLayout.LayoutParams(
+                0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f);
+        tLp.leftMargin = dp(8);
+        row.addView(t, tLp);
+
+        LinearLayout.LayoutParams lp = matchWc();
+        lp.topMargin = dp(8);
+        sidebar.addView(row, lp);
     }
 
     // ============================ 头图 / 状态 / 动作 ============================
@@ -282,7 +551,20 @@ public class MainActivity extends Activity {
         pills.addView(quickPill("重启桌面", new View.OnClickListener() {
             @Override
             public void onClick(View v) {
-                restartProcess("com.android.launcher3", "桌面", null);
+                // 同时支持原版 com.android.launcher3 与改包名共存版 com.zyb.pad.launcher3：
+                // 装了共存版就重启共存版（实验主用），杀完再把它拉回前台
+                // （共存版不是默认 HOME，不会像原版桌面那样被系统自动拉起）；
+                // 没装共存版才按原版/默认 HOME 重启。
+                if (isPackageInstalled("com.zyb.pad.launcher3")) {
+                    restartProcess("com.zyb.pad.launcher3", "桌面",
+                            "am start -n com.zyb.pad.launcher3/"
+                                    + "com.zuoyebang.iot.pad.launcher.LauncherActivity");
+                } else {
+                    String home = defaultHomePackage();
+                    String target = "com.android.launcher3".equals(home)
+                            ? home : "com.android.launcher3";
+                    restartProcess(target, "桌面", null);
+                }
             }
         }), pillLp(0));
 
@@ -345,13 +627,39 @@ public class MainActivity extends Activity {
      *
      * <p>{@code su -c} 后面那串是交给 shell 执行的，{@code $(pidof ...)} 才会展开。
      */
+    private boolean isPackageInstalled(String pkg) {
+        try {
+            getPackageManager().getPackageInfo(pkg, 0);
+            return true;
+        } catch (Throwable t) {
+            return false;
+        }
+    }
+
+    /** 当前默认桌面（HOME）的包名，拿不到返回 null。 */
+    private String defaultHomePackage() {
+        try {
+            android.content.Intent home = new android.content.Intent(
+                    android.content.Intent.ACTION_MAIN);
+            home.addCategory(android.content.Intent.CATEGORY_HOME);
+            android.content.pm.ResolveInfo ri = getPackageManager().resolveActivity(
+                    home, android.content.pm.PackageManager.MATCH_DEFAULT_ONLY);
+            if (ri != null && ri.activityInfo != null) {
+                return ri.activityInfo.packageName;
+            }
+        } catch (Throwable ignored) {
+        }
+        return null;
+    }
+
     private void restartProcess(final String pkg, final String label, final String extra) {
         Toast.makeText(this, "正在重启" + label + "…", Toast.LENGTH_SHORT).show();
         new Thread(new Runnable() {
             @Override
             public void run() {
+                int code = -1;
                 try {
-                    Runtime.getRuntime().exec(new String[]{"su", "-c",
+                    code = Runtime.getRuntime().exec(new String[]{"su", "-c",
                             "kill -9 $(pidof " + pkg + ")"}).waitFor();
                 } catch (Throwable ignored) {
                 }
@@ -364,6 +672,17 @@ public class MainActivity extends Activity {
                         Runtime.getRuntime().exec(new String[]{"su", "-c", extra}).waitFor();
                     } catch (Throwable ignored) {
                     }
+                }
+                // su 被拒时告诉用户，不然「点了没反应」只会以为模块坏了
+                if (code != 0) {
+                    runOnUiThread(new Runnable() {
+                        @Override
+                        public void run() {
+                            Toast.makeText(MainActivity.this,
+                                    "重启" + label + "失败：需要 root 权限",
+                                    Toast.LENGTH_SHORT).show();
+                        }
+                    });
                 }
             }
         }).start();
@@ -605,6 +924,49 @@ public class MainActivity extends Activity {
                 Config.KEY_NATIVE_LAUNCHER);
 
         addDivider(card);
+        addSwitch(card, "原生桌面抽屉",
+                "按住桌面图标拖动时，屏幕顶部会出现原生的「× 移除」和「🗑 卸载」按钮，"
+                        + "按钮样式和行为保持原生不变。拖到「× 移除」松手只把图标从桌面拿掉，"
+                        + "应用仍留在抽屉里、不卸载、不隐藏；拖到「卸载」照旧卸载应用。\n\n"
+                        + "打开这个开关时，被「移除」的桌面图标会被记下来；关掉这个开关后，"
+                        + "之前被移除的图标会全部自动放回原来的位置。小组件的移除也统一用这个"
+                        + "拖动「× 移除」样式（原生），不受这个开关控制。"
+                        + "此开关即时生效（首次安装模块后需重启一次桌面进程加载钩子）",
+                Config.KEY_NATIVE_DRAWER);
+
+        addDivider(card);
+        addSwitch(card, "抽屉 / 多任务背景透明",
+                "原生桌面（Quickstep）的抽屉和多任务默认盖一层纯色背景（allAppsScrimColor / "
+                        + "overviewScrimColor），作业帮桌面下模块自绘的抽屉也是整块实色底色，"
+                        + "同样都把壁纸全挡住了。打开后按下面「背景不透明度」调节：原生桌面把纯色"
+                        + "遮罩改成半透明/透明；作业帮桌面下模块自绘的抽屉则直接铺一张系统壁纸，"
+                        + "再在上面盖可调透明度的遮罩（0% = 清晰看到系统壁纸，100% = 纯色），"
+                        + "不会把桌面图标一起透出来。多任务也直接看到壁纸，"
+                        + "原生抽屉顶部搜索栏区域的保护色和状态栏遮罩也一起去掉。"
+                        + "关掉就回到原来的纯色背景。改完要重启桌面进程生效",
+                Config.KEY_SCRIM_TRANSPARENT);
+        addScrimOpacityRow(card);
+        container.addView(newHint("「背景不透明度」0% = 完全透明直接露壁纸，100% = 原生实色，"
+                + "中间值是半透明。这台设备的 SurfaceFlinger 没有背景模糊能力"
+                + "（ro.surface_flinger.supports_background_blur 为空），做不了模糊，"
+                + "只能靠不透明度调节。"));
+
+        addDivider(card);
+        addSwitch(card, "抽屉背景显示系统壁纸",
+                "作业帮桌面的抽屉底下不画壁纸，透明后只会露出窗口底色。打开后抽屉（包括"
+                        + "共存版 com.zyb.pad.launcher3）弹出来时会在最底层铺一张当前系统壁纸，"
+                        + "上面再叠抽屉图标。和上面的「背景不透明度」配合使用：0% 就是完整壁纸，"
+                        + "调高只是把壁纸压暗。关掉则保持原样",
+                Config.KEY_DRAWER_WALLPAPER);
+        addScaleRow(card, "桌面图标大小", Config.KEY_ICON_SCALE,
+                Config.ICON_SCALE_DEFAULT, Config.ICON_SCALE_MIN, Config.ICON_SCALE_MAX);
+        addScaleRow(card, "抽屉图标大小", Config.KEY_DRAWER_ICON_SCALE,
+                Config.ICON_SCALE_DEFAULT, Config.ICON_SCALE_MIN, Config.ICON_SCALE_MAX);
+        container.addView(newHint("图标大小 100% = 原生；默认 85% 比原来小一圈，"
+                + "而格子尺寸保持原生不变，所以图标之间的间距看起来更大。改完要重启桌面进程生效。"
+                + "「抽屉背景显示系统壁纸」默认开，只影响抽屉；不透明度 0% 时壁纸完整显示。"));
+
+        addDivider(card);
         addSwitch(card, "桌面竖屏",
                 "作业帮把桌面焊死在横屏，而多任务就跑在桌面这个界面里 —— 所以要让多任务能竖着用，"
                         + "必须先让桌面能竖。打开后桌面跟着重力方向走；竖着进多任务就是竖版布局。"
@@ -650,11 +1012,13 @@ public class MainActivity extends Activity {
                 "点「拆分」后当前应用落在哪半边（仅分屏（实验性）打开时有效）。左侧 / 右侧只能选一个",
                 Config.KEY_SPLIT_SIDE,
                 new String[]{"左侧", "右侧"},
-                new int[]{Config.SPLIT_LEFT, Config.SPLIT_RIGHT});
+                new int[]{Config.SPLIT_LEFT, Config.SPLIT_RIGHT},
+                Config.SPLIT_RIGHT);
 
-        container.addView(newHint("这两项跑在桌面进程（com.android.launcher3）里，"
-                + "需要在 LSPosed 作用域里勾选「桌面」，然后重启一次桌面进程才生效。"
-                + "用 root 重启桌面的命令：am force-stop com.android.launcher3"));
+        container.addView(newHint("这两项跑在桌面进程里（原版 com.android.launcher3 / "
+                + "改包名共存版 com.zyb.pad.launcher3），需要在 LSPosed 作用域里勾选对应桌面，"
+                + "然后重启一次桌面进程才生效。"
+                + "也可用 root 重启：am force-stop <桌面包名>"));
     }
 
     /** 窗口页：自由窗口。 */
@@ -731,11 +1095,13 @@ public class MainActivity extends Activity {
                         + "再快就看不清了",
                 Config.KEY_ANIM_SCALE,
                 new String[]{"快 40%", "快 30%", "快 15%", "原速", "慢 20%"},
-                new int[]{60, 70, 85, 100, 120});
+                new int[]{60, 70, 85, 100, 120},
+                100);
 
         container.addView(newHint("动画倍率和三个开关都是独立读的："
-                + "打开应用 / 打开多任务跑在桌面进程（com.android.launcher3），"
-                + "分屏跑在 SystemUI 进程。改完要重启对应进程才生效。"));
+                + "打开应用 / 打开多任务跑在桌面进程（原版 com.android.launcher3 / "
+                + "共存版 com.zyb.pad.launcher3），分屏跑在 SystemUI 进程。"
+                + "改完要重启对应进程才生效。"));
     }
 
     private void buildAboutPage(LinearLayout container) {
@@ -875,6 +1241,140 @@ public class MainActivity extends Activity {
     }
 
     /**
+     * 抽屉 / 多任务背景不透明度滑块：0~100%，默认 0（完全透明）。
+     *
+     * <p>和 {@link #addPercentRow} 的区别是下限是 0 而不是 20——全透明必须可选。
+     * 拖动过程只更新文字，松手才写 prefs + 镜像。
+     */
+    private void addScrimOpacityRow(LinearLayout card) {
+        final String key = Config.KEY_SCRIM_OPACITY;
+        final int init = Math.max(0, Math.min(100, currentInt(key, 0)));
+
+        LinearLayout wrap = new LinearLayout(this);
+        wrap.setOrientation(LinearLayout.VERTICAL);
+        wrap.setPadding(dp(18), dp(12), dp(18), dp(6));
+
+        LinearLayout head = new LinearLayout(this);
+        head.setOrientation(LinearLayout.HORIZONTAL);
+        head.setGravity(android.view.Gravity.CENTER_VERTICAL);
+        wrap.addView(head, matchWc());
+
+        TextView titleView = new TextView(this);
+        titleView.setText("背景不透明度");
+        titleView.setTextSize(16);
+        titleView.setTextColor(TEXT);
+        head.addView(titleView, new LinearLayout.LayoutParams(
+                0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
+
+        final TextView valueView = new TextView(this);
+        valueView.setText(init + "%");
+        valueView.setTextSize(15);
+        valueView.setTypeface(null, android.graphics.Typeface.BOLD);
+        valueView.setTextColor(accentDeep);
+        head.addView(valueView);
+
+        SeekBar bar = new SeekBar(this);
+        bar.setMax(100);
+        bar.setProgress(init);
+        bar.setPadding(dp(2), dp(6), dp(2), dp(6));
+        wrap.addView(bar, matchWc());
+
+        bar.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener() {
+            @Override
+            public void onProgressChanged(SeekBar seekBar, int progress, boolean fromUser) {
+                int pct = Math.round(progress / 5f) * 5;
+                if (pct > 100) {
+                    pct = 100;
+                }
+                valueView.setText(pct + "%");
+            }
+
+            @Override
+            public void onStartTrackingTouch(SeekBar seekBar) {
+            }
+
+            @Override
+            public void onStopTrackingTouch(SeekBar seekBar) {
+                int pct = Math.round(seekBar.getProgress() / 5f) * 5;
+                if (pct > 100) {
+                    pct = 100;
+                }
+                prefs.edit().putInt(key, pct).apply();
+                syncSystemInt(key, pct);
+            }
+        });
+
+        card.addView(wrap, matchWc());
+    }
+
+    /**
+     * 图标大小百分比滑块：{@code min}~{@code max}，步长 5%，默认 {@code fallback}。
+     *
+     * <p>与 {@link #addPercentRow} 类似但上下限可配（图标大小 60%~120%），
+     * 拖动只更新文字，松手才写 prefs + 系统镜像键。
+     */
+    private void addScaleRow(LinearLayout card, String title, final String key,
+            int fallback, final int min, final int max) {
+        final int init = Math.max(min, Math.min(max, currentInt(key, fallback)));
+
+        LinearLayout wrap = new LinearLayout(this);
+        wrap.setOrientation(LinearLayout.VERTICAL);
+        wrap.setPadding(dp(18), dp(12), dp(18), dp(6));
+
+        LinearLayout head = new LinearLayout(this);
+        head.setOrientation(LinearLayout.HORIZONTAL);
+        head.setGravity(android.view.Gravity.CENTER_VERTICAL);
+        wrap.addView(head, matchWc());
+
+        TextView titleView = new TextView(this);
+        titleView.setText(title);
+        titleView.setTextSize(16);
+        titleView.setTextColor(TEXT);
+        head.addView(titleView, new LinearLayout.LayoutParams(
+                0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
+
+        final TextView valueView = new TextView(this);
+        valueView.setText(init + "%");
+        valueView.setTextSize(15);
+        valueView.setTypeface(null, android.graphics.Typeface.BOLD);
+        valueView.setTextColor(accentDeep);
+        head.addView(valueView);
+
+        SeekBar bar = new SeekBar(this);
+        bar.setMax(max - min);
+        bar.setProgress(Math.max(0, Math.min(max - min, init - min)));
+        bar.setPadding(dp(2), dp(6), dp(2), dp(6));
+        wrap.addView(bar, matchWc());
+
+        bar.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener() {
+            @Override
+            public void onProgressChanged(SeekBar seekBar, int progress, boolean fromUser) {
+                int pct = min + Math.round(progress / 5f) * 5;
+                if (pct > max) {
+                    pct = max;
+                }
+                valueView.setText(pct + "%");
+            }
+
+            @Override
+            public void onStartTrackingTouch(SeekBar seekBar) {
+            }
+
+            @Override
+            public void onStopTrackingTouch(SeekBar seekBar) {
+                int pct = min + Math.round(seekBar.getProgress() / 5f) * 5;
+                if (pct > max) {
+                    pct = max;
+                }
+                prefs.edit().putInt(key, pct).apply();
+                syncSystemInt(key, pct);
+            }
+        });
+
+        card.addView(wrap, matchWc());
+    }
+
+    /**
      * 百分比滑动条：标题 + 当前值 + SeekBar。
      *
      * <p>用于自由窗口的宽/高。范围 20%~100%，步长 5 —— 步长太细手指在平板上
@@ -885,7 +1385,9 @@ public class MainActivity extends Activity {
      */
     private void addPercentRow(LinearLayout card, String title, final String key,
             int fallback, final int def) {
-        final int init = currentInt(key, fallback);
+        // 镜像键里可能存着越界值（手 adb 改坏过），显示和滑块都要夹到 20~100，
+        // 否则标题显示 150% 而滑块拉到头，看着像坏了
+        final int init = Math.max(20, Math.min(100, currentInt(key, fallback)));
 
         LinearLayout wrap = new LinearLayout(this);
         wrap.setOrientation(LinearLayout.VERTICAL);
@@ -956,7 +1458,7 @@ public class MainActivity extends Activity {
      * 「都关」的状态，语义上说不通（分屏总得落在某一边）。
      */
     private void addChoiceRow(LinearLayout card, String title, String desc,
-            final String key, final String[] labels, final int[] values) {
+            final String key, final String[] labels, final int[] values, final int def) {
         LinearLayout row = new LinearLayout(this);
         row.setOrientation(LinearLayout.HORIZONTAL);
         row.setGravity(android.view.Gravity.CENTER_VERTICAL);
@@ -986,7 +1488,9 @@ public class MainActivity extends Activity {
         final TextView valueView = new TextView(this);
         valueView.setTextSize(14);
         valueView.setTextColor(accent);
-        valueView.setText(labelOf(labels, values, currentInt(key, values[values.length - 1])));
+        // 用显式默认值而不是 values[最后一项]：动画倍率的选项表最后一项是「慢 20%」，
+        // 而真实默认是 100（原速），取最后一项会让首次显示的和实际生效的不一致。
+        valueView.setText(labelOf(labels, values, currentInt(key, def)));
         row.addView(valueView, new LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.WRAP_CONTENT,
                 LinearLayout.LayoutParams.WRAP_CONTENT));
@@ -994,7 +1498,7 @@ public class MainActivity extends Activity {
         row.setOnClickListener(new View.OnClickListener() {
             @Override
             public void onClick(View v) {
-                int current = currentInt(key, values[values.length - 1]);
+                int current = currentInt(key, def);
                 int checked = 0;
                 for (int i = 0; i < values.length; i++) {
                     if (values[i] == current) {
@@ -1047,20 +1551,39 @@ public class MainActivity extends Activity {
         if (sysKey == null) {
             return;
         }
-        final String cmd = "settings put system " + sysKey + " " + value;
+        execSu("settings put system " + sysKey + " " + value,
+                "写入系统镜像失败：需要 root 权限，本次改动可能重启后丢失");
+    }
+
+    /**
+     * 后台执行一条 su 命令；失败时弹提示而不是静默吞掉。
+     *
+     * <p>以前这里 catch (Throwable ignored)：su 被拒时开关看着拨过去了，
+     * 实际镜像键没写进系统，被 hook 的进程读的还是旧值，用户完全看不出哪里不对。
+     */
+    private void execSu(final String cmd, final String failMsg) {
         new Thread(new Runnable() {
             @Override
             public void run() {
+                int code = -1;
                 try {
-                    Process p = Runtime.getRuntime().exec(new String[]{"su", "-c", cmd});
-                    p.waitFor();
+                    code = Runtime.getRuntime().exec(new String[]{"su", "-c", cmd}).waitFor();
                 } catch (Throwable ignored) {
+                }
+                if (code != 0) {
+                    runOnUiThread(new Runnable() {
+                        @Override
+                        public void run() {
+                            Toast.makeText(MainActivity.this, failMsg, Toast.LENGTH_SHORT).show();
+                        }
+                    });
                 }
             }
         }).start();
     }
 
-    private LinearLayout newCard() {        LinearLayout card = new LinearLayout(this);
+    private LinearLayout newCard() {
+        LinearLayout card = new LinearLayout(this);
         card.setOrientation(LinearLayout.VERTICAL);
         GradientDrawable bg = new GradientDrawable();
         bg.setColor(CARD);
@@ -1197,16 +1720,22 @@ public class MainActivity extends Activity {
      * 不看镜像的话，用户上次打开的开关重启 App 后会显示成关着的。
      */
     private boolean initialChecked(String key) {
-        // 「设置主页用原生列表」「横屏也用单栏」「原生多任务」「原生桌面界面」默认开，
-        // 其余开关默认关
+        // 「设置主页用原生列表」「横屏也用单栏」「侧边栏按 AOSP 整理」「原生多任务」
+        // 「原生桌面界面」「原生桌面抽屉」「LineageOS 对齐」「空状态显示图标」
+        // 「导航栏透明」「强制重染」「抽屉背景透明」默认开，其余开关默认关。
+        // 必须和 ConfigProvider 里各键的默认值一致，否则界面显示和钩子行为会对不上。
         boolean fallback = Config.KEY_NATIVE_HOME.equals(key)
                 || Config.KEY_LANDSCAPE_SINGLE.equals(key)
+                || Config.KEY_EXTRA_PAGE.equals(key)
                 || Config.KEY_NATIVE_RECENTS.equals(key)
                 || Config.KEY_NATIVE_LAUNCHER.equals(key)
+                || Config.KEY_NATIVE_DRAWER.equals(key)
                 || Config.KEY_LOS_ALIGN.equals(key)
                 || Config.KEY_EMPTY_ICON.equals(key)
                 || Config.KEY_NAVBAR_TRANSPARENT.equals(key)
-                || Config.KEY_DEEP_RECOLOR.equals(key);
+                || Config.KEY_DEEP_RECOLOR.equals(key)
+                || Config.KEY_SCRIM_TRANSPARENT.equals(key)
+                || Config.KEY_DRAWER_WALLPAPER.equals(key);
         boolean fromPrefs = prefs.contains(key) ? prefs.getBoolean(key, fallback) : fallback;
         String sysKey = Config.sysKeyOf(key);
         if (sysKey != null) {
@@ -1257,17 +1786,8 @@ public class MainActivity extends Activity {
         if (sysKey == null) {
             return;
         }
-        final String cmd = "settings put system " + sysKey + " " + (value ? "1" : "0");
-        new Thread(new Runnable() {
-            @Override
-            public void run() {
-                try {
-                    Process p = Runtime.getRuntime().exec(new String[]{"su", "-c", cmd});
-                    p.waitFor();
-                } catch (Throwable ignored) {
-                }
-            }
-        }).start();
+        execSu("settings put system " + sysKey + " " + (value ? "1" : "0"),
+                "开关已记录，但写入系统镜像失败（需要 root）；重启相关进程后可能不生效");
     }
 
     /**
@@ -1282,17 +1802,8 @@ public class MainActivity extends Activity {
             return;
         }
         final String safe = value == null ? "" : value.replace("'", "");
-        final String cmd = "settings put system " + sysKey + " '" + safe + "'";
-        new Thread(new Runnable() {
-            @Override
-            public void run() {
-                try {
-                    Process p = Runtime.getRuntime().exec(new String[]{"su", "-c", cmd});
-                    p.waitFor();
-                } catch (Throwable ignored) {
-                }
-            }
-        }).start();
+        execSu("settings put system " + sysKey + " '" + safe + "'",
+                "写入系统镜像失败：需要 root 权限，本次改动可能重启后丢失");
     }
 
     // ============================ 激活状态 ============================

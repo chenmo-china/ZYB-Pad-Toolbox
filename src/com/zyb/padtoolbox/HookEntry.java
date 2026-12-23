@@ -205,8 +205,25 @@ public class HookEntry extends XposedModule {
         }
         // 桌面（作业帮 6.3.2，AOSP 14 分支的 Launcher3 fork）：
         // 多任务点击修复 + 摘掉叠在原生桌面上的浮层
-        if ("com.android.launcher3".equals(lpparam.packageName)) {
+        // 桌面（作业帮 6.3.2，AOSP 14 分支的 Launcher3 fork）：
+        // 原生包名是 com.android.launcher3；改包名共存版是 com.zyb.pad.launcher3。
+        // 两者代码/类名完全一致，只是 applicationId（资源包名）不同。
+        if ("com.android.launcher3".equals(lpparam.packageName)
+                || "com.zyb.pad.launcher3".equals(lpparam.packageName)) {
             ModuleStatus.install(lpparam);
+            // 原生桌面（Quickstep 12）抽屉 / 多任务背景透明：
+            // 改 LauncherState.getWorkspaceScrimColor 的返回值，单独 try 避免被下面的 hook 拖累
+            try {
+                QuickstepScrimHook.install(lpparam.classLoader);
+            } catch (Throwable t) {
+                XposedBridge.log("SettingsEnhance: quickstep scrim hook failed: " + t);
+            }
+            // 原生桌面抽屉：拖动图标到顶部「移除」松手时记下被删的图标，关掉开关后复原
+            try {
+                QuickstepDrawerHook.install(lpparam.classLoader);
+            } catch (Throwable t) {
+                XposedBridge.log("SettingsEnhance: quickstep drawer hook failed: " + t);
+            }
             // 多任务界面就在桌面进程里，而且它跑在 android.uid.system 下、
             // 持有 MANAGE_ACTIVITY_TASKS，可以直接 resizeTask 把浮动窗口掰到配置尺寸
             try {
@@ -215,8 +232,9 @@ public class HookEntry extends XposedModule {
                 XposedBridge.log("SettingsEnhance: freeform size hook failed: " + t);
             }
             try {
-                LauncherHook.install(lpparam.classLoader);
-                XposedBridge.log("SettingsEnhance: launcher loaded in " + lpparam.processName);
+                LauncherHook.install(lpparam.classLoader, lpparam.packageName);
+                XposedBridge.log("SettingsEnhance: launcher loaded in " + lpparam.processName
+                        + " (" + lpparam.packageName + ")");
             } catch (Throwable t) {
                 XposedBridge.log("SettingsEnhance: launcher hook failed: " + t);
             }

@@ -54,9 +54,17 @@ public class ConfigProvider extends ContentProvider {
             long now = System.currentTimeMillis();
             StatusStore.record(ctx, pkg, now);
             try {
-                String key = "com.android.settings".equals(pkg)
-                        ? "hb_settings_ts" : "hb_systemui_ts";
-                sp.edit().putLong(key, now).apply();
+                // 只给设置 / 系统界面两个已知包写时间戳：以前是「非设置就写 systemui」，
+                // 设置建议（settings.intelligence）之类的应用一打点就把系统界面的时间覆盖掉
+                String key = null;
+                if ("com.android.settings".equals(pkg)) {
+                    key = "hb_settings_ts";
+                } else if ("com.android.systemui".equals(pkg)) {
+                    key = "hb_systemui_ts";
+                }
+                if (key != null) {
+                    sp.edit().putLong(key, now).apply();
+                }
             } catch (Throwable ignored) {
             }
             return out;
@@ -101,7 +109,7 @@ public class ConfigProvider extends ContentProvider {
         out.putInt(Config.KEY_SPLIT_SIDE,
                 sp.getInt(Config.KEY_SPLIT_SIDE, Config.SPLIT_RIGHT));
         out.putBoolean(Config.KEY_SPLIT_EXPERIMENT,
-                sp.getBoolean(Config.KEY_SPLIT_EXPERIMENT, true));
+                sp.getBoolean(Config.KEY_SPLIT_EXPERIMENT, false));
         out.putBoolean(Config.KEY_LOS_ALIGN, sp.getBoolean(Config.KEY_LOS_ALIGN, true));
         out.putBoolean(Config.KEY_ANIM_LAUNCH,
                 sp.getBoolean(Config.KEY_ANIM_LAUNCH, false));
@@ -128,6 +136,25 @@ public class ConfigProvider extends ContentProvider {
                 sp.getBoolean(Config.KEY_DEV_UNLOCKED, false));
         out.putBoolean(Config.KEY_DISCLAIMER_OK,
                 sp.getBoolean(Config.KEY_DISCLAIMER_OK, false));
+        // 下面这些键以前漏了：readFromProvider 会读，包里却没有，
+        // 读到的永远是 Bundle 默认值（把 prefs 里的真值冲掉）。
+        out.putBoolean(Config.KEY_NATIVE_DRAWER,
+                sp.getBoolean(Config.KEY_NATIVE_DRAWER, true));
+        out.putBoolean(Config.KEY_LAUNCHER_PORTRAIT,
+                sp.getBoolean(Config.KEY_LAUNCHER_PORTRAIT, false));
+        out.putBoolean(Config.KEY_SCRIM_TRANSPARENT,
+                sp.getBoolean(Config.KEY_SCRIM_TRANSPARENT, true));
+        out.putInt(Config.KEY_SCRIM_OPACITY, sp.getInt(Config.KEY_SCRIM_OPACITY, 0));
+        out.putInt(Config.KEY_ICON_SCALE,
+                sp.getInt(Config.KEY_ICON_SCALE, Config.ICON_SCALE_DEFAULT));
+        out.putInt(Config.KEY_DRAWER_ICON_SCALE,
+                sp.getInt(Config.KEY_DRAWER_ICON_SCALE, Config.ICON_SCALE_DEFAULT));
+        out.putBoolean(Config.KEY_DRAWER_WALLPAPER,
+                sp.getBoolean(Config.KEY_DRAWER_WALLPAPER, true));
+        out.putBoolean(Config.KEY_BIG_CARD_TALL,
+                sp.getBoolean(Config.KEY_BIG_CARD_TALL, false));
+        out.putBoolean(Config.KEY_BIG_CARD_WIDE,
+                sp.getBoolean(Config.KEY_BIG_CARD_WIDE, false));
 
         // 快捷设置（QS 面板）的配置走一条 json，原因是 SystemUI 侧用的是另一套
         // QsConfig（字段名/默认值都不一样），直接塞 Boolean 会互相污染。

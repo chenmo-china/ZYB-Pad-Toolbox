@@ -146,8 +146,60 @@ public final class Config {
      */
     public static final String KEY_NATIVE_LAUNCHER = "native_launcher";
 
+    /**
+     * 原生桌面抽屉（默认开）。
+     *
+     * <p>按住桌面图标拖动时顶部出现的原生「× 移除」/「🗑 卸载」按钮保持原生不变；拖到
+     * 「移除」松手时，只把图标从桌面拿掉，应用留在抽屉里、不卸载，删除前的数据库整行会存到
+     * 桌面自己的文件目录里。关掉这个开关后，桌面进程回到前台时会把之前移除的图标全部插回
+     * 原位置。小组件、文件夹不受这个开关影响。对应 {@link QuickstepDrawerHook}。
+     */
+    public static final String KEY_NATIVE_DRAWER = "native_drawer";
+
     /** 桌面允许竖屏（竖屏多任务的前提），默认关。 */
     public static final String KEY_LAUNCHER_PORTRAIT = "launcher_portrait";
+
+    /**
+     * 原生桌面抽屉 / 多任务背景透明（默认开）。
+     *
+     * <p>AOSP Quickstep 12 的抽屉和多任务共用 DragLayer 底下那层 ScrimView，
+     * 颜色来自 LauncherState.getWorkspaceScrimColor()（allAppsScrimColor /
+     * overviewScrimColor）。打开后把返回值 alpha 清 0，并把 AllAppsContainerView
+     * 的 header 保护色一起抹掉，露出壁纸。
+     */
+    public static final String KEY_SCRIM_TRANSPARENT = "scrim_transparent";
+
+    /**
+     * 抽屉 / 多任务背景不透明度（0~100，默认 0 = 完全透明）。
+     *
+     * <p>0 就是全透明直接露壁纸；100 等于原生实色。中间值是半透明，
+     * 由 {@link QuickstepScrimHook} 按 {@code 原alpha * 不透明度 / 100} 重算。
+     * 设备没有背景模糊能力，做不了模糊。
+     */
+    public static final String KEY_SCRIM_OPACITY = "scrim_opacity";
+
+    /**
+     * 桌面图标大小百分比（默认 85%）。100 = 原生大小；格子/单元格尺寸跟着原生不变，
+     * 所以图标调小后周围间距自然变大。对应 {@link LauncherHook} 的 updateIconSize 调整。
+     */
+    public static final String KEY_ICON_SCALE = "icon_scale";
+
+    /** 抽屉图标大小百分比（默认 85%），语义同 {@link #KEY_ICON_SCALE}。 */
+    public static final String KEY_DRAWER_ICON_SCALE = "drawer_icon_scale";
+
+    /**
+     * 抽屉背景显示系统壁纸（默认开）。
+     *
+     * <p>作业帮把抽屉底色相关逻辑改得只剩窗口底色，透明后看不到系统壁纸；打开后由
+     * {@link LauncherHook} 在抽屉下面临时铺一层当前系统壁纸（WallpaperManager），
+     * 上面保留可调不透明度的遮罩 / 抽屉列表。
+     */
+    public static final String KEY_DRAWER_WALLPAPER = "drawer_wallpaper";
+
+    /** 桌面 / 抽屉图标大小可调范围（百分比）。 */
+    public static final int ICON_SCALE_MIN = 60;
+    public static final int ICON_SCALE_MAX = 120;
+    public static final int ICON_SCALE_DEFAULT = 85;
 
     /**
      * 大卡高度拉到「两行小卡」那么高，默认关。
@@ -303,7 +355,7 @@ public final class Config {
     /**
      * 小窗置顶：回到桌面时，把刚用过的那个自由窗口重新提到最前。
      *
-     * <p>默认开。关掉后按主页键小窗会被桌面盖住（系统原生表现）。
+     * <p>默认关（系统原生表现：按主页键小窗会被桌面盖住）。打开后小窗会自动浮回最上层。
      */
     public static final String KEY_FREEFORM_ONTOP = "freeform_ontop";
 
@@ -384,8 +436,8 @@ public final class Config {
     /** 多任务用 LineageOS 的网格对齐排版，默认开。 */
     public static volatile boolean losAlign = true;
 
-    /** 分屏入口（底部「拆分」+ 长按菜单的左右分屏），默认开。 */
-    public static volatile boolean splitExperiment = true;
+    /** 分屏入口（底部「拆分」+ 长按菜单的左右分屏），默认关（ROM 的 split-select 是残的）。 */
+    public static volatile boolean splitExperiment = false;
 
     /** 打开应用动画加速，默认关（保持原生）。 */
     public static volatile boolean animLaunch;
@@ -430,7 +482,7 @@ public final class Config {
     /** 免责声明是否已签署。 */
     public static volatile boolean disclaimerOk;
 
-    private static long lastLoad;
+    private static volatile long lastLoad;
 
     /**
      * 主题状态由启动 Intent 强制指定时置 true，之后不再去读 provider。
@@ -535,8 +587,26 @@ public final class Config {
         if (KEY_NATIVE_LAUNCHER.equals(prefsKey)) {
             return "se_native_launcher";
         }
+        if (KEY_NATIVE_DRAWER.equals(prefsKey)) {
+            return "se_native_drawer";
+        }
         if (KEY_LAUNCHER_PORTRAIT.equals(prefsKey)) {
             return "se_launcher_portrait";
+        }
+        if (KEY_SCRIM_TRANSPARENT.equals(prefsKey)) {
+            return "se_scrim_transparent";
+        }
+        if (KEY_SCRIM_OPACITY.equals(prefsKey)) {
+            return "se_scrim_opacity";
+        }
+        if (KEY_ICON_SCALE.equals(prefsKey)) {
+            return "se_icon_scale";
+        }
+        if (KEY_DRAWER_ICON_SCALE.equals(prefsKey)) {
+            return "se_drawer_icon_scale";
+        }
+        if (KEY_DRAWER_WALLPAPER.equals(prefsKey)) {
+            return "se_drawer_wallpaper";
         }
         if (KEY_BIG_CARD_TALL.equals(prefsKey)) {
             return "se_big_card_tall";
@@ -712,7 +782,7 @@ public final class Config {
             bigCardWide = b.getBoolean(KEY_BIG_CARD_WIDE, false);
             splitSide = b.getInt(KEY_SPLIT_SIDE, SPLIT_RIGHT);
             losAlign = b.getBoolean(KEY_LOS_ALIGN, true);
-            splitExperiment = b.getBoolean(KEY_SPLIT_EXPERIMENT, true);
+            splitExperiment = b.getBoolean(KEY_SPLIT_EXPERIMENT, false);
             animLaunch = b.getBoolean(KEY_ANIM_LAUNCH, false);
             animRecents = b.getBoolean(KEY_ANIM_RECENTS, false);
             animSplit = b.getBoolean(KEY_ANIM_SPLIT, false);
@@ -763,7 +833,7 @@ public final class Config {
             bigCardWide = p.getBoolean(KEY_BIG_CARD_WIDE, false);
             splitSide = p.getInt(KEY_SPLIT_SIDE, SPLIT_RIGHT);
             losAlign = p.getBoolean(KEY_LOS_ALIGN, true);
-            splitExperiment = p.getBoolean(KEY_SPLIT_EXPERIMENT, true);
+            splitExperiment = p.getBoolean(KEY_SPLIT_EXPERIMENT, false);
             animLaunch = p.getBoolean(KEY_ANIM_LAUNCH, false);
             animRecents = p.getBoolean(KEY_ANIM_RECENTS, false);
             animSplit = p.getBoolean(KEY_ANIM_SPLIT, false);

@@ -77,7 +77,8 @@ echo "[5/6] r8 (shrink + obfuscate)"
 (cd build/stub && "$JDK/bin/jar.exe" cf ../xposed-stub.jar .)
 # 用 R8 而不是 D8：D8 只做 dex 转换，类名方法名原样保留，jadx 打开一览无余。
 # --pg-map-output 留下混淆映射表，万一线上报错要靠它还原堆栈。
-"$JAVA" -cp "$BT/lib/d8.jar" com.android.tools.r8.R8 --release --min-api 31 \
+# -Xmx1g：这台机器页面文件小，R8 默认堆会直接 OutOfMemory（page file too small）
+"$JAVA" -Xmx1024m -cp "$BT/lib/d8.jar" com.android.tools.r8.R8 --release --min-api 31 \
   --lib "$ANDROID_JAR" --lib build/xposed-stub.jar \
   --pg-conf proguard-rules.pro \
   --pg-map-output build/mapping.txt \

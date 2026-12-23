@@ -153,22 +153,37 @@ public class PortraitActivity extends Activity {
     }
 
     private void apply(int mode) {
+        if (mode < Config.PORTRAIT_OFF || mode > Config.PORTRAIT_FORCE) {
+            return;
+        }
         prefs.edit().putInt(Config.KEY_SETTINGS_PORTRAIT, mode).apply();
+        Config.settingsPortrait = mode;
         if (summaryView != null) {
             summaryView.setText(LABELS[mode] + " · " + DESCRIPTIONS[mode]);
         }
         final String cmd = "settings put system " + SYS_KEY + " " + mode;
+        final boolean turningOff = mode == Config.PORTRAIT_OFF;
         new Thread(new Runnable() {
             @Override
             public void run() {
+                int code = -1;
                 try {
-                    Process p = Runtime.getRuntime().exec(new String[]{"su", "-c", cmd});
-                    p.waitFor();
+                    code = Runtime.getRuntime().exec(new String[]{"su", "-c", cmd}).waitFor();
                 } catch (Throwable ignored) {
+                }
+                if (code != 0) {
+                    runOnUiThread(new Runnable() {
+                        @Override
+                        public void run() {
+                            Toast.makeText(PortraitActivity.this,
+                                    "写入失败：需要 root 权限，设置不会生效",
+                                    Toast.LENGTH_SHORT).show();
+                        }
+                    });
                 }
             }
         }).start();
-        Toast.makeText(this, mode == Config.PORTRAIT_OFF
+        Toast.makeText(this, turningOff
                 ? "已关闭，设置恢复横屏"
                 : "已应用，重新打开设置生效", Toast.LENGTH_SHORT).show();
     }

@@ -60,6 +60,20 @@ public final class LauncherHook {
 
     private static final String PKG = "com.android.launcher3";
 
+    /**
+     * 资源包名：Resources.getIdentifier 的第三个参数必须传 resources.arsc 里
+     * 记录的包名，也就是编译时的 package（{@code com.android.launcher3}）。
+     *
+     * <p><b>不能</b>用宿主当前 applicationId 代替：改包名共存版
+     * （{@code com.zyb.pad.launcher3}）只重写了 manifest 的 package，
+     * resources.arsc 的包名还是原来的 {@code com.android.launcher3}。
+     * 传宿主包名会全部查不到（返回 0）。
+     */
+    private static volatile String sResPkg = PKG;
+
+    /** 宿主桌面的 applicationId（原版 com.android.launcher3 / 共存版 com.zyb.pad.launcher3）。 */
+    private static volatile String sHostPkg = PKG;
+
     /** 作业帮的 home，继承 AOSP 的 QuickstepLauncher。 */
     private static final String CLS_HOME =
             "com.zuoyebang.iot.pad.launcher.LauncherActivity";
@@ -397,19 +411,102 @@ public final class LauncherHook {
         }
     }
 
+    /**
+     * 判断宿主是不是作业帮桌面。
+     *
+     * <p>作业帮桌面伪装成 {@code com.android.launcher3}，但保留了自己的
+     * {@code com.zuoyebang.iot.pad.launcher.LauncherActivity}。AOSP 原生 Quickstep
+     * 没有这个类，用类是否存在就能区分，比读 versionCode 更直接。
+     */
+    private static boolean isZybLauncher(ClassLoader cl) {
+        try {
+            XposedHelpers.findClass("com.zuoyebang.iot.pad.launcher.LauncherActivity", cl);
+            return true;
+        } catch (Throwable t) {
+            return false;
+        }
+    }
+
     public static void install(ClassLoader cl) {
+        install(cl, PKG);
+    }
+
+    /** hostPkg 传 LoadPackageParam.packageName，兼容原版与改包名共存版。 */
+    public static void install(ClassLoader cl, String hostPkg) {
+        if (hostPkg != null && !hostPkg.isEmpty()) {
+            // 注意：改包名共存版（com.zyb.pad.launcher3）只改了 manifest 的 package，
+            // resources.arsc 里的资源包名还是编译时的 com.android.launcher3（PKG）。
+            // getIdentifier(name, defType, defPackage) 认的是资源包名，传 hostPkg
+            // 会全部查不到（返回 0），搜索框注入 / custom_container / header 全失效。
+            // 所以 sResPkg 保持资源包名，hostPkg 仅在本文件别处做包名判断时使用。
+            sHostPkg = hostPkg;
+        }
         hookLauncherOrientation(cl);
         hookHomeOverlay(cl);
         hookFeatureFlags(cl);
         hookRecentsBar(cl);
         hookRecentsGrid(cl);
         hookCardAspect(cl);
+        // 桌面 / 抽屉图标大小（默认 85%）：在 DeviceProfile.updateIconSize 之后缩放
+        // iconSizePx / allAppsIconSizePx，格子尺寸保持原生不变，于是间距自然变大。
+        hookIconScale(cl);
         // hookFocusedTaskRatio 不再安装，原因见该方法的注释：它和
         // hookLastComputedTaskSize 互相喂数据，ratio 与 side 同时带上宽度，
         // 算出来是平方关系。大卡高度统一交给 applyBigCardSize 直接写 LayoutParams。
         hookLastComputedTaskSize(cl);
         hookRecentsScroll(cl);
         hookTaskLongPress(cl);
+        // 下面两个是「补偿」型 hook：作业帮桌面把图标长按弹菜单和空白长按弹菜单的
+        // 代码删了，这里补回来。AOSP 原生桌面（Quickstep）这两段是完好的，
+        // 再补一次会重复弹菜单，所以先认一下宿主。
+        // 判别依据：只有作业帮桌面有 com.zuoyebang.iot.pad.launcher.LauncherActivity。
+        if (isZybLauncher(cl)) {
+            // 图标长按菜单：照 AOSP 的做法补回 Workspace.beginDragShared 里
+            // 被删掉的那十几行（弹 popup + 装 preDragCondition），
+            // 不去碰 ItemLongClickListener，原生拖拽流程原样保留。
+            hookBeginDragShared(cl);
+            hookWorkspaceBlankLongPress(cl);
+            // 作业帮桌面把 resources 里的中文整包删了，只剩英文。这里把 AOSP 的
+            // 官方译文接到 TextView.setText 上，图标/空白长按弹窗、微件选择器、
+            // 主屏幕设置页一次全部覆盖。AOSP 桌面自带中文，不需要也不该装。
+            hookGlobalLocalization(cl);
+            // 深链图标查错了资源表（见 applyShortcutIcon 注释），在填充完成后按源包重载
+            hookShortcutIconFix(cl);
+            // 长按菜单里补一项「自由窗口」（作业帮桌面本来没有）
+            hookPopupFreeform(cl);
+            // 弹窗样式：小圆角 + 行间无缝 + 深色模式
+            hookPopupStyle(cl);
+            // 恢复「拖到顶部删除」：作业帮把 DeleteDropTarget.supportsDrop 写死成 false，
+            // 放任不管的话拖动桌面图标时只有「卸载」没有「移除」。放开后顶部重新出现原生
+            // 「× 移除 / 🗑 卸载」两个按钮，拖到「× 移除」只把图标从桌面拿掉（由
+            // QuickstepDrawerHook 在 completeDrop 前记录，关掉「原生桌面抽屉」开关后复原）。
+            hookDeleteDropTarget(cl);
+            // 作业帮把 drop_target_text_size 资源写成了 73sp，顶部「移除 / 卸载」
+            // 文字大得离谱；这里在 DropTargetBar.setInsets 之后统一压回 14sp。
+            hookDropTargetTextSize(cl);
+            // 离开原生抽屉时，作业帮主页会把 ViewPager 切回「作业辅导」页
+            // （MyAppRootView.slideToSubjectTab 写死 childCount-2）；这里在切回
+            // 的瞬间拦一下，并把进入抽屉前所在的页面还原。
+            hookZybSubjectTabGuard(cl);
+            // MyAppFragment.fragmentShow() 在 SDK==31 写死 goToState(NORMAL)，
+            // 抽屉打开时被 ViewPager 页面回调触发会把抽屉当场关掉（闪一下）。
+            hookMyAppFragmentGuard(cl);
+            // 原生应用抽屉：作业帮把抽屉藏起来了（include 1dp+gone、setVisibility 写死
+            // GONE、onFinishInflate 没了 rebindAdapters、TransitionController 的
+            // setProgress 没了位移）。这里把这几处补回去，让原生 AllApps 能显示、
+            // 能长按拖动图标到桌面（见 hookNativeAllApps）。
+            hookNativeAllApps(cl);
+            // 应用抽屉入口/手势/返回：走原生 AllApps 状态机；原生补不出来时 AppDrawer 兜底
+            hookAllAppsEntry(cl);
+            hookAllAppsGesture(cl);
+            hookAllAppsBack(cl);
+        } else {
+            XposedBridge.log("SettingsEnhance: 非作业帮桌面（AOSP 原生），"
+                    + "图标/空白长按原生可用，跳过补偿 hook");
+            // 原生桌面（AOSP Android 12 Launcher3）自己的 AllApps 增强：
+            // 抽屉固定 5 列、右侧常显可拖滑块、顶部可见搜索框、背景透明。
+            hookAospAllAppsEnhance(cl);
+        }
         hookRecentsLayout(cl);
         hookRecentsLaunch(cl);
         hookFreeformOnTop(cl);
@@ -561,7 +658,7 @@ public final class LauncherHook {
         dumpVisiblePage(root);
         try {
             int id = root.getResources().getIdentifier(
-                    "pagertabcontent", "id", "com.android.launcher3");
+                    "pagertabcontent", "id", sResPkg);
             View vp = id == 0 ? null : root.findViewById(id);
             if (vp != null) {
                 emit("PAGER class=" + vp.getClass().getName());
@@ -580,14 +677,14 @@ public final class LauncherHook {
         // 试一下原生 AllApps：把 apps_view 点亮，看列表里有没有数据。
         try {
             int aid = root.getResources().getIdentifier(
-                    "apps_view", "id", "com.android.launcher3");
+                    "apps_view", "id", sResPkg);
             View apps = aid == 0 ? null : root.findViewById(aid);
             if (apps != null) {
                 emit("ALLAPPS class=" + apps.getClass().getName()
                         + " before vis=" + apps.getVisibility());
                 apps.setVisibility(View.VISIBLE);
                 int lid = root.getResources().getIdentifier(
-                        "apps_list_view", "id", "com.android.launcher3");
+                        "apps_list_view", "id", sResPkg);
                 View list = lid == 0 ? null : root.findViewById(lid);
                 if (list != null) {
                     Object ad = XposedHelpers.callMethod(list, "getAdapter");
@@ -608,7 +705,7 @@ public final class LauncherHook {
         // 每个 tab 页对应什么 Fragment：这是「按 tab 关功能卡」的依据。
         try {
             int id = root.getResources().getIdentifier(
-                    "pagertabcontent", "id", "com.android.launcher3");
+                    "pagertabcontent", "id", sResPkg);
             View vp = id == 0 ? null : root.findViewById(id);
             Object adapter = vp == null ? null : XposedHelpers.callMethod(vp, "getAdapter");
             if (adapter != null) {
@@ -629,7 +726,7 @@ public final class LauncherHook {
                 }
             }
             int tid = root.getResources().getIdentifier(
-                    "tablayout_id", "id", "com.android.launcher3");
+                    "tablayout_id", "id", sResPkg);
             View tabs = tid == 0 ? null : root.findViewById(tid);
             if (tabs instanceof android.view.ViewGroup) {
                 android.view.ViewGroup g = (android.view.ViewGroup) tabs;
@@ -713,7 +810,7 @@ public final class LauncherHook {
     private static void dumpVisiblePage(View root) {
         try {
             int id = root.getResources().getIdentifier(
-                    "pagertabcontent", "id", "com.android.launcher3");
+                    "pagertabcontent", "id", sResPkg);
             View vp = id == 0 ? null : root.findViewById(id);
             if (!(vp instanceof android.view.ViewGroup)) {
                 emit("PAGE pager not found");
@@ -1096,7 +1193,7 @@ public final class LauncherHook {
      */
     private static void measureGridRowGap(Object recents) {
         try {
-            int count = (Integer) XposedHelpers.callMethod(recents, "getTaskViewCount");
+            int count = taskViewCount(recents);
             if (count < 2) {
                 return;
             }
@@ -1121,7 +1218,7 @@ public final class LauncherHook {
             int[] hs = new int[count];
             int stdH = Integer.MAX_VALUE;
             for (int i = 0; i < count; i++) {
-                Object tv = XposedHelpers.callMethod(recents, "getTaskViewAt", i);
+                Object tv = taskViewAt(recents, i);
                 if (!(tv instanceof View)) {
                     continue;
                 }
@@ -1340,7 +1437,9 @@ public final class LauncherHook {
      *       {@code goToState} 直接吞掉（实测 before=Overview / after=Overview）。
      *       这也是长按菜单里没有「分屏」的原因。</li>
      *   <li>{@code ENABLE_OVERVIEW_GRID} —— 平板上的网格多任务（当前应用大卡 +
-     *       后台卡片缩一半排在左侧），就是 LineageOS 那个样子。</li>
+     *       后台卡片缩一半排在左侧），就是 LineageOS 那个样子。这个开关不是自带的，
+     *       原生默认 false；现在只在「LineageOS 对齐窗口」开着时覆盖为 true，
+     *       关掉就强制 false 回到原生横排翻页。</li>
      * </ul>
      * 两个开关都是 {@code DebugFlag} 实例，{@code get()} 读的是 {@code mCurrentValue}，
      * 所以按实例把它掰成 true，别去改全局的 defaultValue。
@@ -1350,11 +1449,28 @@ public final class LauncherHook {
             @Override
             protected void safeAfter(MethodHookParam param) {
                 Object key = SafeHook.field(param.thisObject, "key", "d");
-                if (!FLAG_SPLIT.equals(key) && !FLAG_GRID.equals(key)) {
+                if (FLAG_SPLIT.equals(key)) {
+                    if (!Boolean.TRUE.equals(param.getResult())) {
+                        SafeHook.setResult(param, Boolean.TRUE);
+                    }
                     return;
                 }
-                if (!Boolean.TRUE.equals(param.getResult())) {
-                    SafeHook.setResult(param, Boolean.TRUE);
+                if (FLAG_GRID.equals(key)) {
+                    // 网格多任务（大卡 + 小卡阵列）不是 AOSP 自带的：原生默认 false，
+                    // 之前这里无条件掰成 true，导致「LineageOS 对齐窗口」「原生多任务」
+                    // 关掉以后多任务仍是网格。改成跟随「LineageOS 对齐窗口」开关，
+                    // 关掉就强制 false，回到原生横排翻页卡片。
+                    boolean on;
+                    Context ctx = appContext();
+                    if (ctx != null) {
+                        on = losAlign(ctx);
+                    } else {
+                        on = Config.losAlign;
+                    }
+                    boolean cur = Boolean.TRUE.equals(param.getResult());
+                    if (cur != on) {
+                        SafeHook.setResult(param, on);
+                    }
                 }
             }
         };
@@ -1669,7 +1785,7 @@ public final class LauncherHook {
         if (viewWidth <= 0) {
             return null;
         }
-        int count = (Integer) XposedHelpers.callMethod(recents, "getTaskViewCount");
+        int count = taskViewCount(recents);
         if (count <= 0) {
             return null;
         }
@@ -1700,7 +1816,7 @@ public final class LauncherHook {
         int left = Integer.MAX_VALUE;
         int right = Integer.MIN_VALUE;
         for (int i = 0; i < count; i++) {
-            Object tv = XposedHelpers.callMethod(recents, "getTaskViewAt", i);
+            Object tv = taskViewAt(recents, i);
             if (!(tv instanceof View)) {
                 continue;
             }
@@ -2239,7 +2355,7 @@ public final class LauncherHook {
                                 if (ctx == null || !gridActive(ctx)) {
                                     return;
                                 }
-                                int count = (Integer) XposedHelpers.callMethod(rv, "getTaskViewCount");
+                                int count = taskViewCount(rv);
                                 if (count <= 0) {
                                     return;
                                 }
@@ -2279,7 +2395,7 @@ public final class LauncherHook {
                                     }
                                 }
                                 // 退而取最后一张：网格里最右边那张是最近打开的
-                                Object last = XposedHelpers.callMethod(rv, "getTaskViewAt", count - 1);
+                                Object last = taskViewAt(rv, count - 1);
                                 if (last != null) {
                                     sFocusTargetId = taskIdOf(last);
                                     SafeHook.setResult(param, last);
@@ -2518,7 +2634,7 @@ public final class LauncherHook {
      */
     private static void refocusAfterDismiss(Object rv, View view) {
         try {
-            int count = (Integer) XposedHelpers.callMethod(rv, "getTaskViewCount");
+            int count = taskViewCount(rv);
             if (count <= 0) {
                 // 全清空了，原生 startHome() 已经处理
                 return;
@@ -2532,7 +2648,7 @@ public final class LauncherHook {
                 return;
             }
             // 顶替者：网格里最后一张（最靠右 = 最近打开的那个）
-            Object next = XposedHelpers.callMethod(rv, "getTaskViewAt", count - 1);
+            Object next = taskViewAt(rv, count - 1);
             if (next == null) {
                 return;
             }
@@ -2709,7 +2825,7 @@ public final class LauncherHook {
 
     private static void focusRunningTask(Object recents) {
         try {
-            int count = (Integer) XposedHelpers.callMethod(recents, "getTaskViewCount");
+            int count = taskViewCount(recents);
             if (count <= 0) {
                 return;
             }
@@ -2727,7 +2843,7 @@ public final class LauncherHook {
             }
             if (target == null) {
                 // 退而取最后一张卡：网格里最右边那张才是「最后打开的那个」。
-                target = XposedHelpers.callMethod(recents, "getTaskViewAt", count - 1);
+                target = taskViewAt(recents, count - 1);
             }
             if (target == null) {
                 return;
@@ -2970,7 +3086,7 @@ public final class LauncherHook {
             // 正常状态 scrollX 就是 -2889。那句话把「正常」判成了「不用修」，
             // 于是 prog=0 的真故障永远修不到 —— 表现就是进多任务后卡片全在屏幕外，
             // 要等一两秒动画自己跑完才回来。
-            if ((Integer) XposedHelpers.callMethod(recents, "getTaskViewCount") <= 1) {
+            if (taskViewCount(recents) <= 1) {
                 return false;
             }
             // 只看 prog 不够：实测 prog 可能已经爬到 0.96（超过阈值），
@@ -3005,16 +3121,9 @@ public final class LauncherHook {
      * 拿它的 {@code w/h} 正好是公式要的那个数（两种朝向都对得上）。
      */
     private static void refreshCardRatio(Object recents) {
-        try {
-            Object size = XposedHelpers.getObjectField(recents, "mLastComputedGridTaskSize");
-            if (!(size instanceof android.graphics.Rect)) {
-                return;
-            }
-            android.graphics.Rect r = (android.graphics.Rect) size;
-            if (r.width() > 0 && r.height() > 0) {
-                sCardRatio = r.width() / (float) r.height();
-            }
-        } catch (Throwable ignored) {
+        android.graphics.Rect r = gridSmallSize(recents);
+        if (r != null && r.width() > 0 && r.height() > 0) {
+            sCardRatio = r.width() / (float) r.height();
         }
     }
 
@@ -3114,62 +3223,56 @@ public final class LauncherHook {
         }
     }
 
+    // 同一帧内尺寸体检只做一次：alignToFocused 和 clampScroll 都要问，
+    // 原来各算一遍、每遍还遍历两次（先找最大宽、再逐张比对）。
+    private static int sSizesFrameId = -1;
+    private static boolean sSizesOk;
+
     /** 所有可见卡片的宽度是不是都在标准尺寸上（大卡或小卡，±25%）。 */
     private static boolean allCardSizesNormal(Object recents) {
-        int smallWidth = 0;
-        try {
-            Object size = XposedHelpers.getObjectField(recents, "mLastComputedGridTaskSize");
-            if (size instanceof android.graphics.Rect) {
-                smallWidth = ((android.graphics.Rect) size).width();
-            }
-        } catch (Throwable ignored) {
+        if (sSizesFrameId == sFrameId) {
+            return sSizesOk;
         }
-        int count;
-        try {
-            count = (Integer) XposedHelpers.callMethod(recents, "getTaskViewCount");
-        } catch (Throwable t) {
+        sSizesOk = computeCardSizesNormal(recents);
+        sSizesFrameId = sFrameId;
+        return sSizesOk;
+    }
+
+    private static boolean computeCardSizesNormal(Object recents) {
+        int smallWidth = gridSmallWidth(recents);
+        int count = taskViewCount(recents);
+        if (count <= 0 || smallWidth <= 0) {
             return false;
         }
-        // 大卡宽度不能用 getFocusedTaskView() 取。
-        // 实测 prog=0 的中间态里，mFocusedTaskId 指向的卡还是 485 的小卡，
-        // 而真正被画成 1079 大卡的是另一张 —— 拿 485 当基准，1079 就成了
-        // 「异常尺寸」，整个体检直接判 false，clampScroll 于是永远不敢夹，
-        // 大卡一直躺在屏幕外，用户必须左滑才看得见。
-        // 这里改成取「所有卡里最宽的那张」，谁被画成大卡就以谁为准。
+        // 一遍扫完：顺便把每张卡的宽度记下来，第二遍不用再走反射取 View。
+        int[] widths = new int[count];
+        int n = 0;
         int bigWidth = 0;
-        int visible = 0;
         for (int i = 0; i < count; i++) {
-            Object tv = XposedHelpers.callMethod(recents, "getTaskViewAt", i);
-            if (!(tv instanceof View)) {
-                continue;
-            }
-            View v = (View) tv;
-            if (v.getVisibility() != View.VISIBLE) {
+            View v = taskViewAt(recents, i);
+            if (v == null || v.getVisibility() != View.VISIBLE) {
                 continue;
             }
             int width = v.getWidth();
             if (width <= 0) {
                 continue;
             }
-            visible++;
+            widths[n++] = width;
             if (width > bigWidth) {
                 bigWidth = width;
             }
         }
-        if (visible == 0 || bigWidth <= 0 || smallWidth <= 0) {
+        // 大卡宽度不能用 getFocusedTaskView() 取。
+        // 实测 prog=0 的中间态里，mFocusedTaskId 指向的卡还是 485 的小卡，
+        // 而真正被画成 1079 大卡的是另一张 —— 拿 485 当基准，1079 就成了
+        // 「异常尺寸」，整个体检直接判 false，clampScroll 于是永远不敢夹，
+        // 大卡一直躺在屏幕外，用户必须左滑才看得见。
+        // 所以取「所有卡里最宽的那张」，谁被画成大卡就以谁为准。
+        if (n == 0 || bigWidth <= 0) {
             return false;   // 基准都拿不到，宁可不夹
         }
-        for (int i = 0; i < count; i++) {
-            Object tv = XposedHelpers.callMethod(recents, "getTaskViewAt", i);
-            if (!(tv instanceof View)) {
-                continue;
-            }
-            View v = (View) tv;
-            int width = v.getWidth();
-            if (width <= 0 || v.getVisibility() != View.VISIBLE) {
-                continue;
-            }
-            if (!sizeLooksNormal(width, bigWidth, smallWidth)) {
+        for (int i = 0; i < n; i++) {
+            if (!sizeLooksNormal(widths[i], bigWidth, smallWidth)) {
                 return false;
             }
         }
@@ -3208,7 +3311,7 @@ public final class LauncherHook {
         }
         try {
             View view = (View) recents;
-            int count = (Integer) XposedHelpers.callMethod(recents, "getTaskViewCount");
+            int count = taskViewCount(recents);
             if (count <= 0) {
                 return;
             }
@@ -3262,7 +3365,7 @@ public final class LauncherHook {
             sHealStamp = now;
             boolean healed = false;
             for (int i = 0; i < count; i++) {
-                Object tv = XposedHelpers.callMethod(recents, "getTaskViewAt", i);
+                Object tv = taskViewAt(recents, i);
                 if (!(tv instanceof View)) {
                     continue;
                 }
@@ -3294,18 +3397,106 @@ public final class LauncherHook {
      * 它返回的还是 485 的小卡，真正 1079 的大卡是另一张。
      * 所以按「宽度最大的那张」认，跟视觉上看到的一致。
      */
+    // ====================== 反射方法缓存 ======================
+    //
+    // onLayout 每帧都要遍历所有 TaskView，而 XposedHelpers.callMethod 每次都先
+    // findMethodBestMatch（把候选类的所有方法签名挨个比一遍）再 invoke。
+    // 21 张卡时单帧光这一项就是上百次方法查找，实测 onLayout 能到 200ms+。
+    // 这里把两个最热的调用缓存成 Method 直接 invoke，遍历开销只剩 invoke 本身。
+    //
+    // 只缓存 (Class, name, 参数类型) 固定、无重载歧义的方法，签名不变。
+
+    private static Class<?> sRecentsCls;
+    private static java.lang.reflect.Method sMTaskCount;
+    private static java.lang.reflect.Method sMTaskAt;
+
+    private static void ensureTaskViewMethods(Object recents) {
+        Class<?> cls = recents.getClass();
+        if (cls == sRecentsCls && sMTaskCount != null && sMTaskAt != null) {
+            return;
+        }
+        java.lang.reflect.Method c = findMethodUpward(cls, "getTaskViewCount");
+        java.lang.reflect.Method a = findMethodUpward(cls, "getTaskViewAt", int.class);
+        if (c == null || a == null) {
+            sRecentsCls = null;
+            return;
+        }
+        c.setAccessible(true);
+        a.setAccessible(true);
+        sMTaskCount = c;
+        sMTaskAt = a;
+        sRecentsCls = cls;
+    }
+
+    /** 从 {@code cls} 往上找方法（含 private），找不到返回 null。 */
+    private static java.lang.reflect.Method findMethodUpward(
+            Class<?> cls, String name, Class<?>... types) {
+        Class<?> k = cls;
+        while (k != null) {
+            try {
+                return k.getDeclaredMethod(name, types);
+            } catch (NoSuchMethodException ignored) {
+                k = k.getSuperclass();
+            } catch (Throwable ignored) {
+                return null;
+            }
+        }
+        return null;
+    }
+
+    /** 卡片数量；拿不到返回 0。 */
+    private static int taskViewCount(Object recents) {
+        if (recents == null) {
+            return 0;
+        }
+        ensureTaskViewMethods(recents);
+        if (sMTaskCount == null) {
+            return 0;
+        }
+        try {
+            Object r = sMTaskCount.invoke(recents);
+            return r instanceof Integer ? (Integer) r : 0;
+        } catch (Throwable t) {
+            return 0;
+        }
+    }
+
+    /** 第 {@code i} 张卡；拿不到返回 null。 */
+    private static View taskViewAt(Object recents, int i) {
+        if (recents == null) {
+            return null;
+        }
+        ensureTaskViewMethods(recents);
+        if (sMTaskAt == null) {
+            return null;
+        }
+        try {
+            Object r = sMTaskAt.invoke(recents, i);
+            return r instanceof View ? (View) r : null;
+        } catch (Throwable t) {
+            return null;
+        }
+    }
+
+    // 同一帧内「最大卡」只算一次。alignToFocused 的调用链里
+    // syncCurrentPageToFocused / focusedFullyVisible / syncActionsAlpha
+    // 都要问「大卡是哪张」，原来每问一次就完整遍历一遍所有卡片，
+    // 21 张卡时一帧要遍历四五遍。sFrameId 由 onLayout 每帧自增。
+    private static int sFrameId;
+    private static int sBigFrameId = -1;
+    private static View sBigView;
+
     private static View biggestTaskView(Object recents) {
+        if (sBigFrameId == sFrameId) {
+            return sBigView;
+        }
         View best = null;
         int bestWidth = 0;
         try {
-            int count = (Integer) XposedHelpers.callMethod(recents, "getTaskViewCount");
+            int count = taskViewCount(recents);
             for (int i = 0; i < count; i++) {
-                Object tv = XposedHelpers.callMethod(recents, "getTaskViewAt", i);
-                if (!(tv instanceof View)) {
-                    continue;
-                }
-                View v = (View) tv;
-                if (v.getVisibility() != View.VISIBLE) {
+                View v = taskViewAt(recents, i);
+                if (v == null || v.getVisibility() != View.VISIBLE) {
                     continue;
                 }
                 int width = v.getWidth();
@@ -3316,19 +3507,54 @@ public final class LauncherHook {
             }
         } catch (Throwable ignored) {
         }
+        sBigView = best;
+        sBigFrameId = sFrameId;
         return best;
     }
 
     /** 小卡宽度（{@code mLastComputedGridTaskSize.width()}），读不到返回 0。 */
-    private static int gridSmallWidth(Object recents) {
-        try {
-            Object size = XposedHelpers.getObjectField(recents, "mLastComputedGridTaskSize");
-            if (size instanceof android.graphics.Rect) {
-                return ((android.graphics.Rect) size).width();
-            }
-        } catch (Throwable ignored) {
+    // mLastComputedGridTaskSize 是每帧都要读好几次的热字段，
+    // XposedHelpers.getObjectField 每次都 findField，这里缓存成 Field。
+    private static Class<?> sSizeCls;
+    private static java.lang.reflect.Field sSizeField;
+
+    private static android.graphics.Rect gridSmallSize(Object recents) {
+        if (recents == null) {
+            return null;
         }
-        return 0;
+        Class<?> cls = recents.getClass();
+        if (cls != sSizeCls) {
+            java.lang.reflect.Field f = null;
+            Class<?> k = cls;
+            while (k != null && f == null) {
+                try {
+                    f = k.getDeclaredField("mLastComputedGridTaskSize");
+                } catch (NoSuchFieldException ignored) {
+                    k = k.getSuperclass();
+                } catch (Throwable ignored) {
+                    break;
+                }
+            }
+            if (f != null) {
+                f.setAccessible(true);
+            }
+            sSizeField = f;
+            sSizeCls = cls;
+        }
+        if (sSizeField == null) {
+            return null;
+        }
+        try {
+            Object o = sSizeField.get(recents);
+            return o instanceof android.graphics.Rect ? (android.graphics.Rect) o : null;
+        } catch (Throwable t) {
+            return null;
+        }
+    }
+
+    private static int gridSmallWidth(Object recents) {
+        android.graphics.Rect r = gridSmallSize(recents);
+        return r == null ? 0 : r.width();
     }
 
     /**
@@ -3394,7 +3620,7 @@ public final class LauncherHook {
             return;
         }
         try {
-            int count = (Integer) XposedHelpers.callMethod(rv, "getTaskViewCount");
+            int count = taskViewCount(rv);
             if (count <= 0) {
                 // 卡片还没加进来，等下一次布局
                 return;
@@ -3521,6 +3747,8 @@ public final class LauncherHook {
                                 if (!(rv instanceof View)) {
                                     return;
                                 }
+                                // 新的一帧：让「最大卡」这类每帧多次查询的缓存失效。
+                                sFrameId++;
                                 Context ctx = ((View) rv).getContext();
                                 if (ctx == null) {
                                     return;
@@ -3538,8 +3766,7 @@ public final class LauncherHook {
                                 // 唯一例外是 sAlignToFocused：那表示「还有对齐任务没做完」，
                                 // 必须放行，否则进场时大卡永远对不准。
                                 if (gridActive(ctx)) {
-                                    int dirtyCount = (Integer)
-                                            XposedHelpers.callMethod(rv, "getTaskViewCount");
+                                    int dirtyCount = taskViewCount(rv);
                                     float dirtyProg = gridProgressOf(rv);
                                     int dirtyScroll = ((View) rv).getScrollX();
                                     if (!sAlignToFocused
@@ -3568,10 +3795,9 @@ public final class LauncherHook {
                                 // selfHealFocusedSize 一起把布局搅成死循环。
                                 if (gridActive(ctx) && Config.bigCardTall != sLastTallFlag) {
                                     sLastTallFlag = Config.bigCardTall;
-                                    int n = (Integer)
-                                            XposedHelpers.callMethod(rv, "getTaskViewCount");
+                                    int n = taskViewCount(rv);
                                     for (int i = 0; i < n; i++) {
-                                        Object tv = XposedHelpers.callMethod(rv, "getTaskViewAt", i);
+                                        Object tv = taskViewAt(rv, i);
                                         if (!(tv instanceof View)) {
                                             continue;
                                         }
@@ -3643,8 +3869,7 @@ public final class LauncherHook {
                                 // 记开始状态是不行的：alignToFocused / clampScroll 会改
                                 // scrollX，下一轮一比对就永远判成「变了」，脏检查形同虚设。
                                 if (gridActive(ctx)) {
-                                    sPipeCount = (Integer)
-                                            XposedHelpers.callMethod(rv, "getTaskViewCount");
+                                    sPipeCount = taskViewCount(rv);
                                     sPipeProg = gridProgressOf(rv);
                                     sPipeScroll = ((View) rv).getScrollX();
                                 }
@@ -3892,11 +4117,11 @@ public final class LauncherHook {
             sb.append(" max=").append(SafeHook.field(rv, "mMaxScroll"));
             sb.append(" x=").append(((View) rv).getScrollX());
             sb.append(" w=").append(((View) rv).getWidth());
-            int count = (Integer) XposedHelpers.callMethod(rv, "getTaskViewCount");
+            int count = taskViewCount(rv);
             sb.append(" tasks=").append(count);
             int scrollX = ((View) rv).getScrollX();
             for (int i = 0; i < count; i++) {
-                Object tv = XposedHelpers.callMethod(rv, "getTaskViewAt", i);
+                Object tv = taskViewAt(rv, i);
                 if (!(tv instanceof View)) {
                     continue;
                 }
@@ -4211,6 +4436,3748 @@ public final class LauncherHook {
         }
     }
 
+    // ======================= 桌面：图标长按快捷菜单 =======================
+
+    /**
+     * 恢复应用列表（Workspace）上长按图标的快捷菜单。
+     *
+     * <p>现象：长按任意图标毫无反应 —— 不弹菜单，也不进入拖拽。
+     *
+     * <p>根因（classes4/classes5 dex 反编译确认，整条链断了三段）：
+     * <ol>
+     *   <li>{@code ItemLongClickListener.onWorkspaceItemLongClick(View)} 第一步就调
+     *       {@code ZybLauncherBridge.canMoveForAppIcon(v)}。它对「fake app」
+     *       （作业帮塞进桌面的占位图标，{@code WorkSpaceIconController.KEY_FAKE_ICON}）
+     *       返回 false，于是走「{@code checkAndShowUninstallDialog} → 包名不在
+     *       {@code notMoveToFolderPackageList} 就 {@code return false}」这条支路，
+     *       长按当场结束。</li>
+     *   <li>就算过了这一关，后面也只是 {@code beginDrag} 开始拖拽，本身不弹菜单。</li>
+     *   <li>原生「松手弹快捷菜单」的入口 {@code Launcher.showItemInfoPopup} 被整个删了：
+     *       全 APK 里 {@code PopupContainerWithArrow.showForIcon} 只剩
+     *       {@code LauncherAccessibilityDelegate.performAction}（无障碍那条路）还在调。</li>
+     * </ol>
+     *
+     * <p>修法：不碰拖拽（也就不动作业帮的桌面布局锁定），直接复用还活着的
+     * {@code PopupContainerWithArrow.showForIcon(BubbleTextView)} 自己弹菜单。
+     * 它内部先过 {@code canShow()}：图标必须是 {@code BubbleTextView} 且
+     * {@code ShortcutUtil.supportsShortcuts(itemInfo)}；不满足会返回 null，
+     * 这时不接管，交回原逻辑，行为与改动前完全一致（文件夹、小部件照旧）。
+     *
+     * <p>菜单项来自 {@code SystemShortcut.Factory}，这版 ROM 里只剩
+     * {@code AppInfo}（应用信息）、{@code Widgets}（小部件）、{@code Install}，
+     * 卸载/移除/壁纸那几项作业帮没保留，所以弹出来不会带它们。
+     */
+    /**
+     * 长按菜单里的英文文案 → 中文。
+     *
+     * <p>这版 launcher 把中文翻译整包删了，`resources.arsc` 里
+     * `string/app_info_drop_target_label` 和 `string/widget_button_text`
+     * 只剩 default 的 "App info" / "Widgets"（外加 en-rXA、ar-rXB 两个伪语言），
+     * 中文系统下菜单就是英文。这里按显示文字替换，不动资源表。
+     */
+    private static final java.util.HashMap<String, String> POPUP_LABELS =
+            new java.util.HashMap<>();
+
+    static {
+        // 文案全部取自 AOSP 原生桌面 Quickstep_12.apk 的 values-zh-rCN（共 221 条），
+        // 用 aapt2 dump resources 导出后生成，不是手写翻译。
+        java.util.HashMap<String, String> M = POPUP_LABELS;
+        M.put("%1$d wide by %2$d high", "宽 %1$d，高 %2$d");
+        M.put("%1$s downloading, %2$s complete", "正在下载%1$s，已完成 %2$s");
+        M.put("%1$s installing, %2$s complete", "正在安装%1$s，已完成 %2$s");
+        M.put("%1$s is not allowed to make phone calls", "不允许使用“%1$s”拨打电话");
+        M.put("%1$s left today", "今天还可使用 %1$s");
+        M.put("%1$s waiting to install", "%1$s正在等待安装");
+        M.put("%1$s wants to show %2$s slices", "“%1$s”想要显示“%2$s”图块");
+        M.put("%1$s widget", "“%1$s”微件");
+        M.put("%1$s widget added to home screen", "已将“%1$s”微件添加到主屏幕");
+        M.put("%1$s, %2$s", "%1$s、%2$s");
+        M.put("- It can read information from %1$s", "- 可以读取“%1$s”中的信息");
+        M.put("- It can take actions inside %1$s", "- 可以在“%1$s”内执行操作");
+        M.put("< 1 minute", "不到 1 分钟");
+        M.put("Add app icons to Home screen", "将应用图标添加到主屏幕");
+        M.put("Add to Home screen", "添加到主屏幕");
+        M.put("Add to folder with %1$s", "添加到“%1$s”所在文件夹");
+        M.put("Add to folder: %1$s", "添加到“%1$s”文件夹");
+        M.put("Advanced", "高级");
+        M.put("All apps", "所有应用");
+        M.put("All set", "大功告成");
+        M.put("All set!", "大功告成！");
+        M.put("Allow", "允许");
+        M.put("Allow %1$s to show %2$s slices?", "要允许“%1$s”显示“%2$s”图块吗？");
+        M.put("Allow %1$s to show slices from any app", "允许“%1$s”显示任何应用的图块");
+        M.put("Allow Home screen rotation", "允许旋转主屏幕");
+        M.put("Allows an app to add shortcuts without user intervention.", "允许应用自行添加快捷方式。");
+        M.put("Allows the app to change the settings and shortcuts in Home.", "允许应用更改主屏幕中的设置和快捷方式。");
+        M.put("Allows the app to read the settings and shortcuts in Home.", "允许应用读取主屏幕中的设置和快捷方式。");
+        M.put("App", "应用");
+        M.put("App info", "应用信息");
+        M.put("App isn't available", "应用不可用");
+        M.put("App isn't installed.", "未安装该应用。");
+        M.put("App suggestions", "应用建议");
+        M.put("App suggestions added to empty space", "应用建议已添加到空白区域");
+        M.put("App suggestions are disabled", "已停用应用建议");
+        M.put("App suggestions enabled", "已启用应用建议");
+        M.put("App usage settings", "应用使用设置");
+        M.put("Apps list", "应用列表");
+        M.put("Can't load widget", "无法加载微件");
+        M.put("Cancel", "取消");
+        M.put("Change settings", "更改设置");
+        M.put("Change widget settings", "更改微件设置");
+        M.put("Choose an app", "选择应用");
+        M.put("Clear all", "全部清除");
+        M.put("Clear query", "清除查询");
+        M.put("Clear text from search box", "清除搜索框中的文字");
+        M.put("Close", "关闭");
+        M.put("Collapse", "收起");
+        M.put("Conversations", "对话");
+        M.put("Copy", "复制");
+        M.put("Couldn't connect", "无法连接");
+        M.put("Create folder with: %1$s", "创建“%1$s”文件夹");
+        M.put("Decrease height", "减小高度");
+        M.put("Decrease width", "减小宽度");
+        M.put("Deny", "拒绝");
+        M.put("Disabled %1$s", "已停用%1$s");
+        M.put("Disabled by your admin", "已被您的管理员停用");
+        M.put("Dismiss", "关闭");
+        M.put("Don't suggest app", "不要提供应用建议");
+        M.put("Done", "完成");
+        M.put("Double-tap & hold to move a shortcut or use custom actions.", "点按两次并按住快捷方式即可移动该快捷方式或使用自定义操作。");
+        M.put("Double-tap & hold to move a widget or use custom actions.", "点按两次并按住微件即可移动该微件或使用自定义操作。");
+        M.put("Downloaded app disabled in Safe mode", "安全模式下不允许使用下载的此应用");
+        M.put("Drag apps off the bottom row to get app suggestions", "将应用拖离底部，以获取应用建议");
+        M.put("Easily access your most-used apps right on the Home screen. Suggestions will change based on your routines. Apps in favorites row will move to your Home screen.", "直接在主屏幕上轻松访问您最常用的应用。建议会因您的日常安排而变化，收藏行中的应用将移到主屏幕上。");
+        M.put("Easily access your most-used apps right on the Home screen. Suggestions will change based on your routines. Apps on the bottom row will move up to your Home screen.", "直接在主屏幕上轻松访问您最常用的应用。系统会根据您的日常安排提供不同的建议。最下面一排中的应用会向上移动到主屏幕中。");
+        M.put("Easily access your most-used apps, right on the Home screen. Suggestions will change based on your routines. Apps on the bottom row will move to a new folder.", "直接在主屏幕上轻松访问您最常用的应用。系统会根据您的日常安排提供不同的建议。最下面一排中的应用会移到新文件夹中。");
+        M.put("Edit Name", "修改名称");
+        M.put("Failed: %1$s", "失败：%1$s");
+        M.put("Filter", "过滤器");
+        M.put("Folder closed", "文件夹已关闭");
+        M.put("Folder created", "文件夹已创建");
+        M.put("Folder opened, %1$d by %2$d", "文件夹已打开，大小为%1$d×%2$d");
+        M.put("Folder renamed to %1$s", "已将文件夹重命名为“%1$s”");
+        M.put("Folder: %1$s, %2$d items", "文件夹：%1$s，%2$d 个项目");
+        M.put("Folder: %1$s, %2$d or more items", "文件夹：%1$s，%2$d 个或更多项目");
+        M.put("For new apps", "适用于新应用");
+        M.put("Freeform", "自由窗口");
+        M.put("Function+", "Fn+");
+        M.put("Get app suggestions", "获取应用建议");
+        M.put("Get app suggestions on favorites row of your Home screen", "在主屏幕的收藏行获取应用建议");
+        M.put("Get app suggestions on the bottom row of your Home screen", "在主屏幕底部获取应用建议");
+        M.put("Got it", "知道了");
+        M.put("Home", "主屏幕");
+        M.put("Home screen %1$d of %2$d", "主屏幕：第%1$d屏，共%2$d屏");
+        M.put("Home settings", "主屏幕设置");
+        M.put("Increase height", "增加高度");
+        M.put("Increase width", "增加宽度");
+        M.put("Install", "安装");
+        M.put("Item added to folder", "项目已添加到文件夹");
+        M.put("Item added to home screen", "已将项目添加到主屏幕");
+        M.put("Item moved", "已移动项目");
+        M.put("Item removed", "项目已移除");
+        M.put("Loading apps…", "正在加载应用…");
+        M.put("Make sure you don't pause before letting go.", "松开手指前，请确保不要停下来。");
+        M.put("Make sure you don't swipe too close to the bottom of the screen.", "请确保滑动时手的位置不要太靠近屏幕底部。");
+        M.put("Make sure you swipe from the far-right or far-left edge.", "请从最右侧或最左侧边缘开始滑动。");
+        M.put("Make sure you swipe from the right or left edge to the middle of the screen and let go.", "请从右侧或左侧边缘滑动到屏幕中间位置后再松开手指。");
+        M.put("Make sure you swipe straight up, then pause.", "请确保直接向上滑动，然后停住。");
+        M.put("Make sure you swipe straight up.", "请确保直接向上滑动。");
+        M.put("Make sure you swipe up from the bottom edge of the screen.", "请确保从屏幕底部边缘向上滑动。");
+        M.put("More", "更多");
+        M.put("More options", "更多选项");
+        M.put("Most-used apps appear here, and change based on routines", "最常用的应用会显示在此处，显示的项目会根据日常安排而发生变化");
+        M.put("Move item", "移动项目");
+        M.put("Move item here", "将项目移至此处");
+        M.put("Move to Home screen", "移至主屏幕");
+        M.put("Move to favorites position %1$s", "移至收藏夹第 %1$s 个位置");
+        M.put("Move to position %1$s", "移至第 %1$s 个位置");
+        M.put("Move to row %1$s column %2$s", "移至第 %1$s 行第 %2$s 列");
+        M.put("Navigate home", "转到首页");
+        M.put("Navigate up", "转到上一层级");
+        M.put("New home screen page", "主屏幕新页面");
+        M.put("Nice!", "很好！");
+        M.put("No apps found matching ", "未找到与“%1$s”相符的应用");
+        M.put("No more room in the Favorites tray", "收藏栏已满");
+        M.put("No recent items", "近期没有任何内容");
+        M.put("No room on this Home screen", "此主屏幕上已没有空间");
+        M.put("No thanks", "不用了");
+        M.put("No widgets or shortcuts found", "未找到任何微件或快捷方式");
+        M.put("Not set", "未设置");
+        M.put("Notification access needed", "需要获取通知使用权");
+        M.put("Notification dismissed", "已关闭通知");
+        M.put("Notification dots", "通知圆点");
+        M.put("Notifications", "通知");
+        M.put("OFF", "关闭");
+        M.put("ON", "开启");
+        M.put("Off", "已关闭");
+        M.put("On", "已开启");
+        M.put("Page %1$d of %2$d", "第%1$d页，共%2$d页");
+        M.put("Personal", "个人");
+        M.put("Personal apps list", "个人应用列表");
+        M.put("Pin", "固定");
+        M.put("Pin Prediction", "固定预测的应用");
+        M.put("Predicted app: %1$s", "预测的应用：%1$s");
+        M.put("Recent apps", "最近用过的应用");
+        M.put("Remove", "移除");
+        M.put("Resize", "调整大小");
+        M.put("Screenshot", "屏幕截图");
+        M.put("Search", "搜索");
+        M.put("Search apps", "搜索应用");
+        M.put("Search for more apps", "搜索更多应用");
+        M.put("Search query", "搜索查询");
+        M.put("Search…", "搜索…");
+        M.put("See all", "查看全部");
+        M.put("Settings", "设置");
+        M.put("Share", "分享");
+        M.put("Share with", "分享对象");
+        M.put("Share with %s", "与%s分享");
+        M.put("Shortcut isn't available", "无法使用快捷方式");
+        M.put("Shortcuts", "快捷方式");
+        M.put("Shortcuts and notifications", "快捷方式和通知");
+        M.put("Show more", "显示更多");
+        M.put("Show notification dots", "显示通知圆点");
+        M.put("Skip", "跳过");
+        M.put("Skip navigation tutorial?", "要跳过导航教程吗？");
+        M.put("Split screen", "分屏");
+        M.put("Submit query", "提交查询");
+        M.put("Swipe to go back", "滑动即可返回");
+        M.put("Swipe to go home", "上滑可转到主屏幕");
+        M.put("Swipe to switch apps", "滑动即可切换应用");
+        M.put("Swipe up from the bottom of your screen. This gesture always takes you to the Home screen.", "从屏幕底部向上滑动。这个手势会一律将您转到主屏幕。");
+        M.put("Swipe up to go Home", "向上滑动即可转到主屏幕");
+        M.put("Tap to change widget settings", "点按即可更改微件设置");
+        M.put("Tap to close folder", "点按可关闭文件夹");
+        M.put("Tap to finish setup", "点按即可完成设置");
+        M.put("Tap to save rename", "点按可保存新名称");
+        M.put("The app for this icon isn't installed. You can remove it, or search for the app and install it manually.", "未安装此图标对应的应用。您可以移除此图标，也可以尝试搜索相应的应用并手动安装。");
+        M.put("This action isn't allowed by the app or your organization", "该应用或您所在的单位不允许执行此操作");
+        M.put("This app is not installed", "未安装此应用");
+        M.put("This is a system app and can't be uninstalled.", "这是系统应用，无法卸载。");
+        M.put("To change the sensitivity of the back gesture, go to Settings", "如要调节“返回”手势的灵敏度，请转到“设置”");
+        M.put("To get info without opening apps, you can add widgets to your Home screen", "要想不打开应用就能获取信息，您可以将相应微件添加到主屏幕");
+        M.put("To go back to the last screen, swipe from the left or right edge to the middle of the screen.", "如要返回上一个屏幕，请从左侧或右侧边缘滑动到屏幕中间位置。");
+        M.put("To show Notification Dots, turn on app notifications for %1$s", "要显示通知圆点，请开启%1$s的应用通知功能");
+        M.put("To switch between apps, swipe up from the bottom of your screen, hold, then release.", "如需在应用之间切换，请从屏幕底部向上滑动后按住，然后松开。");
+        M.put("Touch & hold the widget to move it around the Home screen", "轻触并按住该微件即可将其在主屏幕上四处移动");
+        M.put("Touch & hold to move a shortcut.", "轻触并按住快捷方式即可移动该快捷方式。");
+        M.put("Touch & hold to move a widget.", "轻触并按住微件即可移动该微件。");
+        M.put("Try again", "重试");
+        M.put("Try holding the window for longer before releasing.", "请尝试按住窗口较长时间，然后再松开手指。");
+        M.put("Turn off work apps", "关闭工作应用");
+        M.put("Turn on work apps", "开启工作应用");
+        M.put("Tutorial %1$d/%2$d", "教程 %1$d/%2$d");
+        M.put("Undo", "撤消");
+        M.put("Uninstall", "卸载");
+        M.put("Unknown", "未知");
+        M.put("Updated %1$s", "更新时间：%1$s");
+        M.put("Useful info at your fingertips", "实用信息触手可及");
+        M.put("Voice search", "语音搜索");
+        M.put("Wallpaper & style", "壁纸和样式");
+        M.put("Wallpapers", "壁纸");
+        M.put("When phone is rotated", "手机旋转时");
+        M.put("Widget resized to width %1$s height %2$s", "微件尺寸已调整为：宽度 %1$s，高度 %2$s");
+        M.put("Widgets", "微件");
+        M.put("Widgets and shortcuts aren't available", "无法使用微件和快捷方式");
+        M.put("Widgets disabled in Safe mode", "安全模式下不允许使用微件");
+        M.put("Widgets list", "微件列表");
+        M.put("Widgets list closed", "微件列表已关闭");
+        M.put("Work", "工作");
+        M.put("Work apps are badged and visible to your IT admin", "工作应用带有标志，您的 IT 管理员可以看到工作应用");
+        M.put("Work apps are off. Your work apps can’t send you notifications, use your battery, or access your location", "工作应用已关闭。工作应用无法向您发送通知、不能耗用电池电量，也无法获取您的位置信息");
+        M.put("Work apps are paused", "工作应用已暂停");
+        M.put("Work apps list", "工作应用列表");
+        M.put("Work profile", "工作资料");
+        M.put("You can find this later in the %1$s app", "您之后可以在“%1$s”应用中找到此教程");
+        M.put("You completed the go Home gesture.", "您完成了“转到主屏幕”手势教程。");
+        M.put("You completed the go Home gesture. Next up, learn how to go back.", "您完成了“转到主屏幕”手势教程。接下来了解如何返回。");
+        M.put("You completed the go back gesture.", "您完成了“返回”手势教程。");
+        M.put("You completed the switch apps gesture.", "您完成了“切换应用”手势教程。");
+        M.put("You learned how to swipe from the right to go back. Next up, learn how to switch apps.", "您已了解如何使用“从右侧向左滑动”手势返回。接下来了解如何切换应用。");
+        M.put("You learned how to use gestures. To turn off gestures, go to Settings.", "您已了解如何使用手势了。如要关闭手势，请转到“设置”。");
+        M.put("Your predicted apps", "您可能想要使用的应用");
+        M.put("Your work apps can’t send you notifications, use your battery, or access your location", "工作应用无法向您发送通知、不能耗用电池电量，也无法获取您的位置信息");
+        M.put("You’re ready to start using your phone", "您可以开始使用手机了");
+        M.put("delete", "Delete 键");
+        M.put("enter", "Enter 键");
+        M.put("install shortcuts", "安装快捷方式");
+        M.put("read Home settings and shortcuts", "读取主屏幕设置和快捷方式");
+        M.put("space", "空格键");
+        M.put("write Home settings and shortcuts", "写入主屏幕设置和快捷方式");
+        // Widgets 一律沿用 AOSP 的译法「微件」，和上面 Widgets list / Can't load widget
+        // 等条目保持一致。别再单独覆盖成「小部件」——那会让同一个菜单里出现两种叫法。
+    }
+
+    /**
+     * 把整条查表翻译装到 {@code TextView.setText} / {@code setHint} /
+     * {@code View.setContentDescription} 上，覆盖桌面进程里的<b>所有</b>界面。
+     *
+     * <p><b>为什么不再用 {@link #localizePopup} 那种「拿到 View 再递归替换」。</b>
+     * 那种做法只能处理「我们主动去遍历」的那一棵树。实际需要汉化的界面有三处：
+     * 图标长按弹窗、空白长按弹窗、<b>微件选择器（WidgetsFullSheet）</b>、
+     * <b>主屏幕设置页（SettingsActivity$LauncherSettingsFragment）</b>。
+     * 后两个是独立 Activity / 独立浮层，生命周期和弹窗完全无关，
+     * 想在弹窗的时机顺手替换根本够不着 —— 这就是之前「汉化未完成」的根因。
+     *
+     * <p>换成拦 setText 之后，谁渲染文案都会经过这里，一次覆盖全部界面，
+     * 也不用关心各页面的 inflate 时机。
+     *
+     * <p><b>只钩 2 参重载。</b> {@code TextView} 里所有写文字的入口最终都收敛到
+     * {@code setText(CharSequence, BufferType)}：
+     * <pre>
+     * setText(int resId)        → setText(getContext().getResources().getText(resId))
+     * setText(CharSequence)     → setText(text, mBufferType)
+     * setText(int, BufferType)  → setText(getContext().getResources().getText(resId), type)
+     * </pre>
+     * 只钩这一个就够，钩 1 参重载反而会在「1 参调 2 参」的链路上翻倍执行。
+     *
+     * <p>用反射遍历 {@code getDeclaredMethods()} 而不是
+     * {@code findAndHookMethod("android.widget.TextView", ...)}：{@code BufferType}
+     * 是 framework 里的嵌套类，拿模块自己的 ClassLoader 解析容易踩坑，
+     * 直接从宿主 ClassLoader 拿到的方法对象最稳。
+     */
+    private static void hookGlobalLocalization(ClassLoader cl) {
+        int hooked = 0;
+        try {
+            Class<?> tv = XposedHelpers.findClass("android.widget.TextView", cl);
+            for (java.lang.reflect.Method m : tv.getDeclaredMethods()) {
+                if (!"setText".equals(m.getName()) || m.getParameterTypes().length != 2) {
+                    continue;
+                }
+                Class<?>[] pt = m.getParameterTypes();
+                if (pt[0] != CharSequence.class) {
+                    continue;
+                }
+                XposedBridge.hookMethod(m, new SafeHook() {
+                    @Override
+                    protected void safeBefore(MethodHookParam param) {
+                        param.args[0] = translateText(param.args[0]);
+                    }
+                });
+                hooked++;
+            }
+        } catch (Throwable t) {
+            SafeHook.log("全局 setText 钩子失败: " + t);
+        }
+
+        try {
+            Class<?> tv = XposedHelpers.findClass("android.widget.TextView", cl);
+            XposedBridge.hookMethod(
+                    tv.getDeclaredMethod("setHint", CharSequence.class), new SafeHook() {
+                        @Override
+                        protected void safeBefore(MethodHookParam param) {
+                            param.args[0] = translateText(param.args[0]);
+                        }
+                    });
+            hooked++;
+        } catch (Throwable t) {
+            SafeHook.log("setHint 钩子失败: " + t);
+        }
+
+        try {
+            Class<?> v = XposedHelpers.findClass("android.view.View", cl);
+            XposedBridge.hookMethod(
+                    v.getDeclaredMethod("setContentDescription", CharSequence.class),
+                    new SafeHook() {
+                        @Override
+                        protected void safeBefore(MethodHookParam param) {
+                            param.args[0] = translateText(param.args[0]);
+                        }
+                    });
+            hooked++;
+        } catch (Throwable t) {
+            SafeHook.log("setContentDescription 钩子失败: " + t);
+        }
+
+        SafeHook.log("全局汉化钩子已装: " + hooked + " 个");
+    }
+
+    /**
+     * plurals 资源的替换规则。
+     *
+     * <p>带数量的文案走 {@code Resources.getQuantityString()}，返回的是已经格式化好的
+     * 成品字符串（例如 {@code "3 widgets"}），查表命中不了 —— 表里存的是
+     * {@code "%1$d widgets"} 这种模板。AOSP 的 zh-rCN 里这 6 条 plurals 全都有译文，
+     * 所以这里用正则把「数字 + 量词」的形式兜住。
+     *
+     * <p>规则只认「整个字符串就是这条数量短语」的情况（{@code matches()} 而非
+     * {@code find()}），避免误伤「3 widgets available in Settings」这类长句。
+     */
+    private static final class PluralRule {
+        final java.util.regex.Pattern pattern;
+        final String replacement;
+
+        PluralRule(String regex, String replacement) {
+            this.pattern = java.util.regex.Pattern.compile(regex);
+            this.replacement = replacement;
+        }
+    }
+
+    private static final PluralRule[] PLURAL_RULES = {
+            // plurals/widgets_count
+            new PluralRule("^(\\d+) widgets?$", "$1 个微件"),
+            // plurals/shortcuts_count
+            new PluralRule("^(\\d+) shortcuts?$", "$1 个快捷方式"),
+            // plurals/dotted_app_label
+            new PluralRule("^(.+), has (\\d+) notifications?$", "$1，有 $2 个通知"),
+            // plurals/abc_slice_duration_days
+            new PluralRule("^(\\d+) days? ago$", "$1 天前"),
+            // plurals/abc_slice_duration_min
+            new PluralRule("^(\\d+) min ago$", "$1 分钟前"),
+            // plurals/abc_slice_duration_years
+            new PluralRule("^(\\d+) yr ago$", "$1 年前"),
+    };
+
+    /**
+     * 查表把英文换成中文，查不到原样返回。
+     *
+     * <p>{@code o instanceof String} 先走一遍快路径：{@code setText} 是高频调用，
+     * 每次 {@code toString()} 在非 String 的 CharSequence 上都会新建对象，
+     * 桌面滑动时这些分配会变成 GC 压力。
+     *
+     * <p>正则兜底只在「表里没有 + 长度短 + 含数字」时才跑。三个条件同时成立才进正则，
+     * 是因为 {@code setText} 在列表滚动时每秒能进上千次，无脑跑 6 条正则
+     * 会把 UI 线程拖垮。
+     */
+    private static Object translateText(Object o) {
+        if (!(o instanceof CharSequence)) {
+            return o;
+        }
+        String key = o instanceof String ? (String) o : o.toString();
+        String cn = POPUP_LABELS.get(key);
+        if (cn != null) {
+            return cn;
+        }
+        if (key.length() > 60 || !hasDigit(key)) {
+            return o;
+        }
+        for (PluralRule rule : PLURAL_RULES) {
+            java.util.regex.Matcher m = rule.pattern.matcher(key);
+            if (m.matches()) {
+                return m.replaceFirst(rule.replacement);
+            }
+        }
+        return o;
+    }
+
+    private static boolean hasDigit(String s) {
+        for (int i = 0; i < s.length(); i++) {
+            char c = s.charAt(i);
+            if (c >= '0' && c <= '9') {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /** 深链行视图的类名，遍历时靠它认出来。 */
+    private static final String DEEP_SHORTCUT_VIEW =
+            "com.android.launcher3.shortcuts.DeepShortcutView";
+
+    /** 图标修正成功只记一条日志，否则每次弹菜单都会刷屏。 */
+    private static boolean sIconFixLogged;
+
+    /**
+     * 修正深链行的图标。
+     *
+     * <p><b>为什么要修。</b>这版 ROM 把 {@code ShortcutInfo} 里的 {@code iconResId}
+     * 直接拿去<b>桌面自己的</b> {@code Resources} 查了。设置应用的快捷方式图标叫
+     * {@code ic_shortcut_data_usage}，ID 是 {@code 0x7F08030B}；而 {@code 0x7F08xxxx}
+     * 正好落在桌面 APK 自己的 drawable 段里，于是查出来是打印机、电源键这类无关图形。
+     * 真机实测：WLAN 查成空白图形、流量使用情况查成打印机、电池查成电源键。
+     *
+     * <p>这里从 {@code DeepShortcutView.mDetail}（{@link android.content.pm.ShortcutInfo}）
+     * 取回真实包名和图标资源 ID，再用<b>那个包自己的</b> {@code Resources} 加载，
+     * 写回 {@code mIconView} 的背景。对所有应用的深链都生效，不是只针对设置。
+     *
+     * <p>字段名按 {@code mDetail} / {@code mIconView} 取，这两个名字在本机
+     * {@code classes5.dex} 里用 dexdump 核对过。{@code iconResId} 在
+     * {@code ShortcutInfo} 里跨版本改过名，所以两种写法都试。
+     */
+    private static void applyShortcutIcon(View row) {
+        try {
+            Object detail = XposedHelpers.getObjectField(row, "mDetail");
+            if (detail == null) {
+                return;
+            }
+            String pkg = null;
+            try {
+                pkg = (String) XposedHelpers.callMethod(detail, "getPackage");
+            } catch (Throwable ignored) {
+                // 走下面的字段兜底
+            }
+            if (pkg == null) {
+                try {
+                    pkg = (String) XposedHelpers.getObjectField(detail, "mPackageName");
+                } catch (Throwable ignored) {
+                    // 拿不到包名就没法定位资源表，直接放弃
+                }
+            }
+            if (pkg == null) {
+                return;
+            }
+
+            int resId = 0;
+            try {
+                resId = XposedHelpers.getIntField(detail, "mIconResId");
+            } catch (Throwable ignored) {
+                // 换下一个名字
+            }
+            if (resId == 0) {
+                try {
+                    resId = XposedHelpers.getIntField(detail, "iconResId");
+                } catch (Throwable ignored) {
+                    // 两个名字都没有，说明这条快捷方式是位图图标，不用管
+                }
+            }
+            if (resId == 0) {
+                return;
+            }
+
+            Object iconViewObj = XposedHelpers.getObjectField(row, "mIconView");
+            if (!(iconViewObj instanceof View)) {
+                return;
+            }
+            View iconView = (View) iconViewObj;
+
+            android.content.Context ctx = iconView.getContext();
+            android.content.res.Resources res =
+                    ctx.getPackageManager().getResourcesForApplication(pkg);
+            android.graphics.drawable.Drawable d;
+            try {
+                d = res.getDrawable(resId, null);
+            } catch (Throwable t) {
+                d = res.getDrawable(resId);
+            }
+            if (d == null) {
+                return;
+            }
+            // 深色模式适配：设置应用的 ic_shortcut_* 是带 ?attr/colorControlNormal 着色的
+            // 矢量图，跨包取出来时拿不到宿主的主题，会固定成浅色模式下的深灰，
+            // 放在深色弹窗上基本看不见。这里只对矢量图按行内文字颜色重新着色 ——
+            // 文字颜色本身是跟着主题走的，用它能同时保证浅色/深色下的对比度。
+            // 位图和自适应图标（例如 Gmail 的彩色圆形图标）不动，否则会把原色毁掉。
+            try {
+                if (d instanceof android.graphics.drawable.VectorDrawable) {
+                    Object bubble = XposedHelpers.getObjectField(row, "mBubbleText");
+                    if (bubble instanceof android.widget.TextView) {
+                        int color = ((android.widget.TextView) bubble).getCurrentTextColor();
+                        d = d.mutate();
+                        d.setTint(color);
+                    }
+                }
+            } catch (Throwable ignored) {
+                // 着色失败就按原样用
+            }
+            iconView.setBackground(d);
+            if (!sIconFixLogged) {
+                sIconFixLogged = true;
+                SafeHook.log("深链图标已按源包重载: " + pkg + " 0x"
+                        + Integer.toHexString(resId));
+            }
+        } catch (Throwable t) {
+            SafeHook.log("深链图标修正失败: " + t);
+        }
+    }
+
+    /**
+     * 在 {@code DeepShortcutView.applyShortcutInfo()} 之后修图标。
+     *
+     * <p>这是唯一可靠的时机。{@code showForIcon()} 返回时行虽然 inflate 好了，
+     * 但 {@code mDetail} 还是 null（真机 dump 已确认：那一刻 {@code bubble_text} 是空串）。
+     * 而 {@code applyShortcutInfo(WorkspaceItemInfo, ShortcutInfo, PopupContainerWithArrow)}
+     * 执行完，{@code mDetail} 必然已经赋值，不用靠 postDelayed 猜时间。
+     *
+     * <p>方法签名从本机 {@code classes5.dex} 用 dexdump 核对过。
+     */
+    private static void hookShortcutIconFix(ClassLoader cl) {
+        try {
+            Class<?> c = XposedHelpers.findClass(DEEP_SHORTCUT_VIEW, cl);
+            int hooked = 0;
+            for (java.lang.reflect.Method m : c.getDeclaredMethods()) {
+                if (!"applyShortcutInfo".equals(m.getName())) {
+                    continue;
+                }
+                XposedBridge.hookMethod(m, new SafeHook() {
+                    @Override
+                    protected void safeAfter(MethodHookParam param) {
+                        if (param.thisObject instanceof View) {
+                            View row = (View) param.thisObject;
+                            applyShortcutIcon(row);
+                            // 深链行是异步补进来的，晚于弹窗那次统一排版，
+                            // 这里重新排一次：新行要接上末行的直角/圆角，行数也变了
+                            restyleOwningPopup(row);
+                        }
+                    }
+                });
+                hooked++;
+            }
+            SafeHook.log("深链图标修正钩子: " + hooked + " 个");
+        } catch (Throwable t) {
+            SafeHook.log("深链图标修正钩子安装失败: " + t);
+        }
+    }
+
+    // ======================= 长按菜单：自由窗口 =======================
+
+    /** 我们自己插进去的「自由窗口」行标记，用来防止重复插入。 */
+    private static final String TAG_FREEFORM = "settingsenhance_freeform";
+
+    /** 菜单里的显示名。 */
+    private static final String FREEFORM_LABEL = "自由窗口";
+
+    /** 新开窗口时占屏幕的比例（沿用 AOSP 任务菜单里自由窗口的大致尺寸）。 */
+    private static final float FREEFORM_W_RATIO = 0.62f;
+    private static final float FREEFORM_H_RATIO = 0.72f;
+
+    /**
+     * 给图标的弹出菜单加一项「自由窗口」。
+     *
+     * <p><b>为什么钩 {@code onInflationComplete} 而不是 {@code show()}。</b>
+     * 图标的弹出菜单走的不是 {@code ArrowPopup.show()}，而是
+     * {@code PopupContainerWithArrow.populateAndShow()} 末尾的
+     * {@code reorderAndShow(int)}（dexdump 核对过：全 dex 里
+     * {@code ArrowPopup.show()} 只有一个调用点，在空白长按的
+     * {@code OptionsPopupView} 里）。两条路径的顺序都是：
+     * <pre>
+     * setupForDisplay();                   // addView + orientAboutObject()
+     * reverseOrder(i);                     // 按对齐方向翻转行序
+     * onInflationComplete(true);           // ← 这里插
+     * assignMarginsAndBackgrounds(this);   // 给每个子行配背景 + 间距
+     * addArrow();
+     * animateOpen();
+     * </pre>
+     * 插在 {@code reverseOrder} 之后，行序不会被翻；插在
+     * {@code assignMarginsAndBackgrounds} 之前，新行的背景和边距由原生代码配好。
+     *
+     * <p>唯一的副作用是位置：{@code orientAboutObject()} 在 {@code setupForDisplay}
+     * 里就按当时的测量高度算完了，多一行会顶出屏幕上沿。这个交给
+     * {@link #stylePopupRows} 结尾那次重排补回来。
+     */
+    private static void hookPopupFreeform(ClassLoader cl) {
+        try {
+            Class<?> popup = XposedHelpers.findClass(
+                    "com.android.launcher3.popup.PopupContainerWithArrow", cl);
+            Class<?> decl = declaringClass(popup, "onInflationComplete", boolean.class);
+            if (decl == null) {
+                SafeHook.log("自由窗口：找不到 onInflationComplete，跳过");
+                return;
+            }
+            XposedHelpers.findAndHookMethod(decl, "onInflationComplete", boolean.class,
+                    new SafeHook() {
+                        @Override
+                        protected void safeAfter(MethodHookParam param) {
+                            if (param.thisObject == null) {
+                                return;
+                            }
+                            // 只有图标的弹出菜单才加；OptionsPopupView 之类不走这里
+                            if (!"com.android.launcher3.popup.PopupContainerWithArrow"
+                                    .equals(param.thisObject.getClass().getName())) {
+                                return;
+                            }
+                            injectFreeformRow(param.thisObject);
+                        }
+                    });
+            SafeHook.log("自由窗口菜单项已安装");
+        } catch (Throwable t) {
+            SafeHook.log("自由窗口菜单项安装失败: " + t);
+        }
+    }
+
+    /**
+     * 真正把「自由窗口」这一行塞进菜单。
+     *
+     * <p>只对能启动的图标生效：文件夹、小部件、还在下载的图标在
+     * {@code ItemInfo.getIntent()} 上都拿不到 Intent，插了也是死项，直接不插。
+     */
+    private static void injectFreeformRow(Object popup) {
+        if (!(popup instanceof View)) {
+            return;
+        }
+        View popupView = (View) popup;
+        Context ctx = popupView.getContext();
+
+        Object iconObj = null;
+        try {
+            iconObj = XposedHelpers.getObjectField(popup, "mOriginalIcon");
+        } catch (Throwable ignored) {
+            // 字段名对不上就算了，下面没图标也插不了
+        }
+        if (!(iconObj instanceof View)) {
+            return;
+        }
+        Object item = ((View) iconObj).getTag();
+        if (item == null) {
+            return;
+        }
+        android.content.Intent intent = null;
+        try {
+            Object r = XposedHelpers.callMethod(item, "getIntent");
+            if (r instanceof android.content.Intent) {
+                intent = (android.content.Intent) r;
+            }
+        } catch (Throwable ignored) {
+            // 没有 getIntent() 说明不是可启动项
+        }
+        if (intent == null) {
+            return;
+        }
+
+        ViewGroup container = freeformContainer(popup, popupView, ctx);
+        if (container == null) {
+            return;
+        }
+        if (container.findViewWithTag(TAG_FREEFORM) != null) {
+            return;   // 已经插过了
+        }
+
+        int layoutId = ctx.getResources().getIdentifier("system_shortcut", "layout", sResPkg);
+        if (layoutId == 0) {
+            SafeHook.log("自由窗口：找不到 system_shortcut 布局");
+            return;
+        }
+
+        View row = null;
+        try {
+            // 用带下标的那个重载，插到第 0 位 —— 深链容器里它上面就是「微件」，
+            // 这样「应用信息 / 微件 / 自由窗口 / 各应用的深链」顺序才顺。
+            Object r = XposedHelpers.callMethod(popup, "inflateAndAdd", layoutId, container, 0);
+            if (r instanceof View) {
+                row = (View) r;
+            }
+        } catch (Throwable t) {
+            SafeHook.log("自由窗口：inflate 失败 " + t);
+        }
+        if (row == null) {
+            return;
+        }
+
+        android.widget.TextView bubble = null;
+        View iconView = null;
+        try {
+            Object r = XposedHelpers.callMethod(row, "getBubbleText");
+            if (r instanceof android.widget.TextView) {
+                bubble = (android.widget.TextView) r;
+            }
+        } catch (Throwable ignored) {
+            // 下面两个都拿不到就把这行撤掉
+        }
+        try {
+            Object r = XposedHelpers.callMethod(row, "getIconView");
+            if (r instanceof View) {
+                iconView = (View) r;
+            }
+        } catch (Throwable ignored) {
+            // 同上
+        }
+        if (bubble == null || iconView == null) {
+            container.removeView(row);
+            SafeHook.log("自由窗口：布局不是 DeepShortcutView，已撤掉");
+            return;
+        }
+
+        bubble.setText(FREEFORM_LABEL);
+        // 图标颜色取行内文字颜色：文字本身跟着主题走，浅色/深色下都不会糊在背景里
+        int color = bubble.getCurrentTextColor();
+        if (color == 0) {
+            color = 0xFF202124;
+        }
+        iconView.setBackground(new FreeformGlyph(color));
+        row.setTag(TAG_FREEFORM);
+
+        final Object fPopup = popup;
+        final Context fCtx = ctx;
+        final android.content.Intent fIntent = new android.content.Intent(intent);
+        row.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                // 先把菜单关掉再起窗口，否则小窗会顶在菜单下面
+                try {
+                    XposedHelpers.callMethod(fPopup, "close", false);
+                } catch (Throwable ignored) {
+                    // 关不掉也不影响启动，用户点空白处同样能收起来
+                }
+                launchInFreeform(fCtx, fIntent);
+            }
+        });
+        // 这一行不支持拖动换位，别让它进拖拽流程
+        row.setLongClickable(false);
+        // 关键：只把容器自己设成 VISIBLE 不够。真机日志实测
+        // {@code container=LinearLayout vis=0 n=2 parentVis=4} —— 行插进去了、
+        // 容器也是可见的，但容器的<b>父</b>容器是 INVISIBLE，整行照样不显示。
+        // updateHiddenShortcuts() 在行加进来之前就按「空容器」把它藏掉了，
+        // 所以要把从容器到弹窗根这一路的可见性都放开。
+        showUpTo(container, popupView);
+        SafeHook.log("自由窗口：已插入 " + intent + " container="
+                + container.getClass().getSimpleName()
+                + " n=" + container.getChildCount());
+    }
+
+    /** 从 {@code v} 一路往上到 {@code top}（不含），把沿途的可见性都放开。 */
+    private static void showUpTo(View v, View top) {
+        View p = v;
+        while (p != null && p != top) {
+            if (p.getVisibility() != View.VISIBLE) {
+                p.setVisibility(View.VISIBLE);
+            }
+            ViewParent parent = p.getParent();
+            p = parent instanceof View ? (View) parent : null;
+        }
+    }
+
+    /**
+     * 找放行的容器。
+     *
+     * <p><b>不能插 {@code mWidgetContainer}。</b>那是「微件」那一行所在的容器，
+     * 它是个<b>横向</b> LinearLayout（真机实测：插进去之后「微件」和「自由窗口」
+     * 会各占一半宽度并排挤在一行里）。真正纵向排列的是
+     * {@code mDeepShortcutContainer}，也就是 {@code deep_shortcuts_container}，
+     * 深链快捷方式一行一个都排在里面。
+     */
+    private static ViewGroup freeformContainer(Object popup, View popupView, Context ctx) {
+        try {
+            Object c = XposedHelpers.getObjectField(popup, "mDeepShortcutContainer");
+            if (c instanceof ViewGroup) {
+                return (ViewGroup) c;
+            }
+        } catch (Throwable ignored) {
+            // 换 id 兜底
+        }
+        int id = ctx.getResources().getIdentifier("deep_shortcuts_container", "id", sResPkg);
+        if (id != 0) {
+            View v = popupView.findViewById(id);
+            if (v instanceof ViewGroup) {
+                return (ViewGroup) v;
+            }
+        }
+        return null;
+    }
+
+    /**
+     * 把目标应用放进一个自由窗口。
+     *
+     * <p>分两种情况，顺序不能反：
+     * <ol>
+     *   <li><b>已经有任务</b>：必须走 {@code startActivityFromRecents(taskId, options)}。
+     *       这时 {@code options} 里的窗口模式才会真正落到那个任务上；如果直接
+     *       {@code startActivity}，系统只把老任务提到前台，还是全屏，看着像没生效。</li>
+     *   <li><b>没有任务</b>：才用 {@code startActivity(intent, options)} 新开一个。</li>
+     * </ol>
+     * 窗口模式常量 {@link #WM_FREEFORM}，和设备上「小窗置顶」用的是同一个。
+     */
+    private static void launchInFreeform(Context ctx, android.content.Intent intent) {
+        String pkg = intent.getPackage();
+        if (pkg == null && intent.getComponent() != null) {
+            pkg = intent.getComponent().getPackageName();
+        }
+        android.graphics.Rect bounds = freeformBounds(ctx);
+
+        if (pkg != null) {
+            List<?> tasks = recentTaskList();
+            if (tasks != null) {
+                for (int i = 0; i < tasks.size(); i++) {
+                    Object t = tasks.get(i);
+                    if (t == null || !pkg.equals(basePackageOf(t))) {
+                        continue;
+                    }
+                    int id = recentTaskIdOf(t);
+                    if (id >= 0 && startTaskFreeform(id, bounds)) {
+                        SafeHook.log("自由窗口：复用任务 #" + id + " " + pkg);
+                        return;
+                    }
+                }
+            }
+        }
+        try {
+            android.app.ActivityOptions opts = android.app.ActivityOptions.makeBasic();
+            XposedHelpers.callMethod(opts, "setLaunchWindowingMode", WM_FREEFORM);
+            if (bounds != null) {
+                opts.setLaunchBounds(bounds);
+            }
+            intent.addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK);
+            ctx.startActivity(intent, opts.toBundle());
+            SafeHook.log("自由窗口：新开 " + pkg);
+        } catch (Throwable t) {
+            SafeHook.log("自由窗口启动失败: " + t);
+        }
+    }
+
+    /** 按自由窗口模式从最近任务里拉起指定任务；成功返回 true。 */
+    private static boolean startTaskFreeform(int taskId, android.graphics.Rect bounds) {
+        try {
+            android.app.ActivityOptions opts = android.app.ActivityOptions.makeBasic();
+            XposedHelpers.callMethod(opts, "setLaunchWindowingMode", WM_FREEFORM);
+            if (bounds != null) {
+                opts.setLaunchBounds(bounds);
+            }
+            Class<?> atmClass = XposedHelpers.findClass("android.app.ActivityTaskManager", null);
+            Object atm = XposedHelpers.callStaticMethod(atmClass, "getService");
+            Object r = XposedHelpers.callMethod(atm, "startActivityFromRecents",
+                    taskId, opts.toBundle());
+            // START_SUCCESS == 0
+            if (r instanceof Integer && (Integer) r == 0) {
+                return true;
+            }
+            SafeHook.log("自由窗口 startFromRecents r=" + r);
+        } catch (Throwable t) {
+            SafeHook.log("自由窗口 startFromRecents: " + t);
+        }
+        return false;
+    }
+
+    /** 居中、占屏幕约六成宽七成高的窗口区域。 */
+    private static android.graphics.Rect freeformBounds(Context ctx) {
+        try {
+            android.util.DisplayMetrics dm = ctx.getResources().getDisplayMetrics();
+            int w = (int) (dm.widthPixels * FREEFORM_W_RATIO);
+            int h = (int) (dm.heightPixels * FREEFORM_H_RATIO);
+            int x = (dm.widthPixels - w) / 2;
+            int y = (dm.heightPixels - h) / 2;
+            return new android.graphics.Rect(x, y, x + w, y + h);
+        } catch (Throwable t) {
+            return null;
+        }
+    }
+
+    /**
+     * 「自由窗口」图标：一个圆角外框 + 右下角一个实心小窗。
+     *
+     * <p>不用资源图标：桌面 APK 里没有现成的自由窗口图形，最接近的
+     * {@code ic_split_screen} 是分屏的竖切图，语义不对。这里按 Material 的
+     * picture-in-picture 造型手绘，边长按视图尺寸等比缩放（1 单位 = 1/24 边长），
+     * 所以换分辨率不会变形。
+     */
+    private static final class FreeformGlyph extends Drawable {
+        private final int mColor;
+
+        FreeformGlyph(int color) {
+            mColor = color;
+        }
+
+        @Override
+        public void draw(android.graphics.Canvas canvas) {
+            android.graphics.Rect b = getBounds();
+            float u = Math.min(b.width(), b.height()) / 24f;
+            float w = 19f * u;
+            float h = 14f * u;
+            float x = b.left + (b.width() - w) / 2f;
+            float y = b.top + (b.height() - h) / 2f;
+            android.graphics.Paint p = new android.graphics.Paint(
+                    android.graphics.Paint.ANTI_ALIAS_FLAG);
+            p.setColor(mColor);
+            p.setStyle(android.graphics.Paint.Style.STROKE);
+            p.setStrokeWidth(1.8f * u);
+            float r = 2.6f * u;
+            canvas.drawRoundRect(x, y, x + w, y + h, r, r, p);
+
+            p.setStyle(android.graphics.Paint.Style.FILL);
+            float iw = 8f * u;
+            float ih = 6f * u;
+            float ix = x + w - iw - 2.4f * u;
+            float iy = y + h - ih - 2.4f * u;
+            canvas.drawRoundRect(ix, iy, ix + iw, iy + ih, 1.2f * u, 1.2f * u, p);
+        }
+
+        @Override
+        public void setAlpha(int alpha) {
+            // 单色图形，整体透明度由宿主控制，这里不需要单独处理
+        }
+
+        @Override
+        public void setColorFilter(android.graphics.ColorFilter colorFilter) {
+            // 同上
+        }
+
+        @Override
+        public int getOpacity() {
+            return android.graphics.PixelFormat.TRANSLUCENT;
+        }
+    }
+
+    // ======================= 长按菜单：圆角方形 =======================
+
+    /**
+     * 菜单每一行的圆角半径（dp）。
+     *
+     * <p>原生是「两端全圆的药丸」：{@code assignMarginsAndBackgrounds} 给首行配
+     * {@code mRoundedTop}、末行配 {@code mRoundedBottom}，圆角直接取行高的一半。
+     * 这里统一改成小圆角方形，视觉上和设置页那些卡片一致。
+     */
+    private static final float POPUP_CORNER_DP = 12f;
+
+    /** 夜间模式下行的底色（Material 深色面板色）。 */
+    private static final int NIGHT_ROW_COLOR = 0xFF303134;
+
+    /** 夜间模式下文字与图标色。 */
+    private static final int NIGHT_TEXT_COLOR = 0xFFE8EAED;
+
+    /**
+     * 把一行的药丸背景改成小圆角矩形。
+     *
+     * <p>不换 drawable，只改它的圆角：{@code assignMarginsAndBackgrounds} 结尾会跑
+     * 一段颜色动画（{@code setChildColor}），换掉 drawable 等于把动画对象丢了，
+     * 颜色会停在中间帧。原地 {@code setCornerRadii} 就只动形状，颜色照旧。
+     *
+     * <p>{@code mutate()} 必须先调：各行背景都是 {@code getConstantState().newDrawable()}
+     * 造出来的，共享同一个 state，不 mutate 会把所有行一起改（结果一样但语义不清）。
+     */
+    private static void applyRowCorner(View row, float[] radii) {
+        if (row == null) {
+            return;
+        }
+        try {
+            Drawable bg = row.getBackground();
+            if (!(bg instanceof android.graphics.drawable.GradientDrawable)) {
+                return;
+            }
+            bg.mutate();
+            ((android.graphics.drawable.GradientDrawable) bg).setCornerRadii(radii);
+        } catch (Throwable ignored) {
+            // 个别行的背景不是 GradientDrawable（比如资源图），保持原样
+        }
+    }
+
+    /**
+     * 在弹窗<b>显示出来之前</b>就把样式改好，避免「先看到药丸、再跳成圆角方形」的闪动。
+     *
+     * <p>{@code assignMarginsAndBackgrounds} 是 {@code show()} / {@code reorderAndShow()}
+     * 里给每行配背景的那一步，紧跟着才是 {@code addArrow()} 和 {@code animateOpen()}。
+     * 在它之后立刻改圆角，改的是还没淡入的视图，用户看不到中间态。
+     *
+     * <p>之前只在弹窗弹出后 {@code postDelayed(80ms)} 改，所以会先亮一帧原生药丸
+     * 再跳成新样式，看起来就是「闪一下」。
+     */
+    private static void hookPopupStyle(ClassLoader cl) {
+        try {
+            Class<?> arrow = XposedHelpers.findClass("com.android.launcher3.popup.ArrowPopup", cl);
+            Class<?> decl = declaringClass(arrow, "assignMarginsAndBackgrounds", ViewGroup.class);
+            if (decl == null) {
+                SafeHook.log("菜单样式：找不到 assignMarginsAndBackgrounds，跳过");
+                return;
+            }
+            XposedHelpers.findAndHookMethod(decl, "assignMarginsAndBackgrounds",
+                    ViewGroup.class, new SafeHook() {
+                        @Override
+                        protected void safeAfter(MethodHookParam param) {
+                            Object self = param.thisObject;
+                            if (self instanceof View) {
+                                stylePopupRows(self, (View) self);
+                            }
+                        }
+                    });
+            SafeHook.log("菜单样式钩子已安装");
+
+            // 出屏兜底。原生 orientAboutObject() 是在 show() 里调用的，
+            // 而它算位置时「自由窗口」那行还没插进来，菜单比它以为的高一截，
+            // 贴着屏幕上下沿时就会顶出去（设置那个 6 项菜单顶得最明显）。
+            // 这里在 orient 之后再量一次实际位置拉回来。
+            try {
+                Class<?> oc = declaringClass(arrow, "orientAboutObject");
+                if (oc != null) {
+                    XposedHelpers.findAndHookMethod(oc, "orientAboutObject", new SafeHook() {
+                        @Override
+                        protected void safeAfter(MethodHookParam param) {
+                            final Object self = param.thisObject;
+                            if (!(self instanceof View)) {
+                                return;
+                            }
+                            final View v = (View) self;
+                            v.post(new Runnable() {
+                                @Override
+                                public void run() {
+                                    placePopupOnScreen(self, v);
+                                }
+                            });
+                        }
+                    });
+                    SafeHook.log("菜单出屏兜底已安装");
+                } else {
+                    SafeHook.log("菜单出屏兜底：找不到 orientAboutObject");
+                }
+            } catch (Throwable t) {
+                SafeHook.log("菜单出屏兜底安装失败: " + t);
+            }
+
+            // animateOpen 是整套流程的最后一步（此时 addArrow / 定位 / 行插入
+            // 全都做完了），在这里做最后一次校正，用户看到的第一帧就是对的。
+            try {
+                Class<?> ac = declaringClass(arrow, "animateOpen");
+                if (ac != null) {
+                    XposedHelpers.findAndHookMethod(ac, "animateOpen", new SafeHook() {
+                        @Override
+                        protected void safeBefore(MethodHookParam param) {
+                            Object self = param.thisObject;
+                            if (self instanceof View) {
+                                placePopupOnScreen(self, (View) self);
+                            }
+                        }
+                    });
+                    SafeHook.log("菜单最终定位校正已安装");
+                }
+            } catch (Throwable t) {
+                SafeHook.log("菜单最终定位校正安装失败: " + t);
+            }
+        } catch (Throwable t) {
+            SafeHook.log("菜单样式钩子安装失败: " + t);
+        }
+    }
+
+    // ==================== 原生桌面尺寸 / 抽屉壁纸 / 页面还原 状态 ====================
+
+    /** 进入原生抽屉前主页 ViewPager 所在页面；-1 表示没有记录。 */
+    private static int sPagerSavedIndex = -1;
+    /** 离开抽屉后的一小段时间内，拦截 MyAppRootView 自动切回学科 tab。 */
+    private static long sPagerGuardUntil = 0L;
+    /** 抽屉打开时铺在 apps_view 下面的系统壁纸 View。 */
+    private static View sDrawerWallpaper;
+
+    private static int clampPct(int v, int min, int max) {
+        if (v < min) {
+            return min;
+        }
+        if (v > max) {
+            return max;
+        }
+        return v;
+    }
+
+    /** 当前进程的 Application Context（DeviceProfile 钩子里拿不到 Context 时用）。 */
+    private static Context currentAppContext() {
+        try {
+            Class<?> at = Class.forName("android.app.ActivityThread");
+            Object app = at.getMethod("currentApplication").invoke(null);
+            if (app instanceof Context) {
+                return (Context) app;
+            }
+            Object thread = at.getMethod("currentActivityThread").invoke(null);
+            if (thread != null) {
+                Object a2 = at.getMethod("getApplication").invoke(thread);
+                if (a2 instanceof Context) {
+                    return (Context) a2;
+                }
+            }
+        } catch (Throwable ignored) {
+        }
+        return null;
+    }
+
+    /**
+     * 桌面 / 抽屉图标大小缩放（默认 85%）。
+     *
+     * <p>在 {@code DeviceProfile.updateIconSize(float, Resources)} 之后改：
+     * <ul>
+     *   <li>{@code iconSizePx}：桌面 / 热座 / 文件夹预览的基准图标尺寸；</li>
+     *   <li>{@code allAppsIconSizePx}：抽屉网格图标尺寸；</li>
+     *   <li>{@code BaseIconFactory.workSpaceIconSize}：图标位图生成尺寸（同步改，
+     *       否则图标还是按旧尺寸生成再被缩着画，会发虚）。</li>
+     * </ul>
+     * 单元格（cellWidthPx/cellHeightPx/allAppsCellHeightPx）是在原尺寸下算好的，
+     * 这里<b>不动</b>他们 —— 图标变小而格子不变，间距自然就变大了。
+     */
+    private static void hookIconScale(final ClassLoader cl) {
+        try {
+            Class<?> dp = XposedHelpers.findClass("com.android.launcher3.DeviceProfile", cl);
+            XposedHelpers.findAndHookMethod(dp, "updateIconSize", float.class,
+                    android.content.res.Resources.class, new SafeHook() {
+                        @Override
+                        protected void safeAfter(MethodHookParam param) {
+                            try {
+                                Context ctx = currentAppContext();
+                                if (ctx == null) {
+                                    return;
+                                }
+                                int ws = Config.sysInt(ctx, "se_icon_scale",
+                                        Config.ICON_SCALE_DEFAULT);
+                                int dr = Config.sysInt(ctx, "se_drawer_icon_scale",
+                                        Config.ICON_SCALE_DEFAULT);
+                                ws = clampPct(ws, 50, 150);
+                                dr = clampPct(dr, 50, 150);
+                                Object self = param.thisObject;
+                                if (ws != 100) {
+                                    int old = XposedHelpers.getIntField(self, "iconSizePx");
+                                    int nw = Math.max(1, Math.round(old * ws / 100f));
+                                    XposedHelpers.setIntField(self, "iconSizePx", nw);
+                                    try {
+                                        Class<?> bif = XposedHelpers.findClassIfExists(
+                                                "com.android.launcher3.icons.BaseIconFactory", cl);
+                                        if (bif != null) {
+                                            XposedHelpers.setStaticIntField(
+                                                    bif, "workSpaceIconSize", nw);
+                                        }
+                                    } catch (Throwable ignored) {
+                                    }
+                                    try {
+                                        XposedHelpers.callMethod(self,
+                                                "updateHotseatIconSize", nw);
+                                    } catch (Throwable ignored) {
+                                    }
+                                }
+                                if (dr != 100) {
+                                    int oldA = XposedHelpers.getIntField(
+                                            self, "allAppsIconSizePx");
+                                    XposedHelpers.setIntField(self, "allAppsIconSizePx",
+                                            Math.max(1, Math.round(oldA * dr / 100f)));
+                                }
+                                SafeHook.log("图标缩放: 桌面 " + ws + "% -> iconSizePx="
+                                        + XposedHelpers.getIntField(self, "iconSizePx")
+                                        + " 抽屉 " + dr + "% -> allAppsIconSizePx="
+                                        + XposedHelpers.getIntField(self, "allAppsIconSizePx"));
+                                // 拖放条高度：作业帮把 dynamic_grid_drop_target_size 从原生 52dp
+                                // 改成 100dp，导致「移除/卸载」按钮被拉成 80dp 高的方块。
+                                // 改回原生 52dp，按钮才能是扁药丸。
+                                try {
+                                    int barPx = Math.round(
+                                            52f * ctx.getResources().getDisplayMetrics().density);
+                                    XposedHelpers.setIntField(self,
+                                            "dropTargetBarSizePx", barPx);
+                                } catch (Throwable ignored) {
+                                }
+                            } catch (Throwable t) {
+                                SafeHook.log("图标缩放失败: " + t);
+                            }
+                        }
+                    });
+            SafeHook.log("图标大小 hook 已挂上（默认桌面/抽屉 85%）");
+        } catch (Throwable t) {
+            SafeHook.log("图标大小 hook 失败: " + t);
+        }
+    }
+
+    /**
+     * 把顶部「× 移除 / 🗑 卸载」文字压回 14sp。
+     *
+     * <p>作业帮把 {@code dimen/drop_target_text_size} 改成了 {@code 73sp}，
+     * {@code DeviceProfile.dropTargetTextSizePx} 读的正是它，然后
+     * {@code DropTargetBar.setInsets} 给每个 {@code ButtonDropTarget} 调
+     * {@code setTextSize(0, dropTargetTextSizePx)}，字体才会大得离谱。
+     */
+    private static void hookDropTargetTextSize(ClassLoader cl) {
+        try {
+            Class<?> bar = XposedHelpers.findClass(
+                    "com.android.launcher3.DropTargetBar", cl);
+            XposedHelpers.findAndHookMethod(bar, "setInsets",
+                    android.graphics.Rect.class, new SafeHook() {
+                        @Override
+                        protected void safeAfter(MethodHookParam param) {
+                            try {
+                                Object[] targets = (Object[]) XposedHelpers.getObjectField(
+                                        param.thisObject, "mDropTargets");
+                                if (targets == null) {
+                                    return;
+                                }
+                                for (Object o : targets) {
+                                    if (o instanceof android.widget.TextView) {
+                                        shrinkDropTarget((android.widget.TextView) o);
+                                    }
+                                }
+                            } catch (Throwable ignored) {
+                            }
+                        }
+                    });
+            SafeHook.log("删除目标文字大小已压回 14sp");
+        } catch (Throwable t) {
+            SafeHook.log("删除目标文字大小 hook 失败: " + t);
+        }
+        // 作业帮的 DropTargetBar.onLayout 把每个拖放按钮的 top 写成 dpToPx(20)，
+        // bottom 仍是 measuredHeight。条高 100dp 时按钮高 80dp（方块）；条高改回原生
+        // 52dp 后只剩 32dp，文字会被裁。这里在 onLayout 之后把子按钮的 top 校正回 0，
+        // 高度 = 条高 52dp，配合 28dp 圆角就是原生的扁药丸。
+        try {
+            Class<?> bar = XposedHelpers.findClass(
+                    "com.android.launcher3.DropTargetBar", cl);
+            XposedHelpers.findAndHookMethod(bar, "onLayout", boolean.class,
+                    int.class, int.class, int.class, int.class, new SafeHook() {
+                        @Override
+                        protected void safeAfter(MethodHookParam param) {
+                            try {
+                                Object[] targets = (Object[]) XposedHelpers.getObjectField(
+                                        param.thisObject, "mDropTargets");
+                                if (targets == null) {
+                                    return;
+                                }
+                                for (Object o : targets) {
+                                    if (o instanceof android.view.View) {
+                                        android.view.View v = (android.view.View) o;
+                                        if (v.getVisibility() == android.view.View.GONE) {
+                                            continue;
+                                        }
+                                        int h52 = Math.round(52f
+                                        * v.getResources().getDisplayMetrics().density);
+                                if (v.getTop() != 0 || v.getBottom() != h52) {
+                                    v.layout(v.getLeft(), 0, v.getRight(), h52);
+                                }
+                                    }
+                                }
+                            } catch (Throwable ignored) {
+                            }
+                        }
+                    });
+        } catch (Throwable t) {
+            SafeHook.log("拖放条 onLayout 校正 hook 失败: " + t);
+        }
+        // 图标：ButtonDropTarget 构造时把 mDrawableSize 也读成了 drop_target_text_size(73sp)，
+        // setDrawable() 里 setBounds(0,0,mDrawableSize,mDrawableSize) → 图标跟文字一起变得巨大。
+        // 拖拽开始时还会再 setDrawable 一次，所以也 hook 它，保证 bounds 一直是 14sp。
+        try {
+            Class<?> bdt = XposedHelpers.findClassIfExists(
+                    "com.android.launcher3.ButtonDropTarget", cl);
+            if (bdt != null) {
+                XposedHelpers.findAndHookMethod(bdt, "setDrawable", int.class, new SafeHook() {
+                    @Override
+                    protected void safeAfter(MethodHookParam param) {
+                        if (param.thisObject instanceof android.widget.TextView) {
+                            shrinkDropTarget((android.widget.TextView) param.thisObject);
+                        }
+                    }
+                });
+            }
+        } catch (Throwable t) {
+            SafeHook.log("删除目标图标尺寸 hook 失败: " + t);
+        }
+        // 「卸载」按钮：作业帮把 SecondaryDropTarget.setupUi(UNINSTALL) 里的原生图标
+        // (ic_uninstall_no_shadow，垃圾桶) 换成了灰圆底 webp，还删掉了 updateText("卸载")，
+        // 拖拽时只剩一个灰点里的迷你垃圾桶、没有文字、也不成药丸。这里还原成原生：
+        // 垃圾桶图标 + "卸载"文字，其余药丸样式交给 shrinkDropTarget 统一处理。
+        try {
+            Class<?> sec = XposedHelpers.findClass(
+                    "com.android.launcher3.SecondaryDropTarget", cl);
+            Class<?> del = XposedHelpers.findClass(
+                    "com.android.launcher3.accessibility.LauncherAccessibilityDelegate", cl);
+            final int uninstall = XposedHelpers.getStaticIntField(del, "UNINSTALL");
+            XposedHelpers.findAndHookMethod(sec, "setupUi", int.class, new SafeHook() {
+                @Override
+                protected void safeAfter(MethodHookParam param) {
+                    try {
+                        if (!(param.args[0] instanceof Integer)
+                                || (Integer) param.args[0] != uninstall) {
+                            return;
+                        }
+                        android.widget.TextView tv = (android.widget.TextView) param.thisObject;
+                        tv.setText("卸载");
+                        tv.setContentDescription("卸载");
+                        try {
+                            XposedHelpers.setObjectField(tv, "mText", "卸载");
+                        } catch (Throwable ignored) {
+                        }
+                        android.graphics.drawable.Drawable trash = makeTrashDrawable(tv);
+                        if (trash != null) {
+                            try {
+                                XposedHelpers.setObjectField(tv, "mDrawable", trash);
+                            } catch (Throwable ignored) {
+                            }
+                            tv.setCompoundDrawablesRelative(trash, null, null, null);
+                        }
+                        shrinkDropTarget(tv);
+                        SafeHook.log("卸载按钮已还原原生样式（垃圾桶+卸载）");
+                    } catch (Throwable t) {
+                        SafeHook.log("卸载按钮样式还原失败: " + t);
+                    }
+                }
+            });
+        } catch (Throwable t) {
+            SafeHook.log("卸载按钮样式 hook 失败: " + t);
+        }
+    }
+
+    /**
+     * 用原生 AOSP 的 ic_uninstall_no_shadow 造型画一个垃圾桶图标（按当前主题配色）。
+     * 作业帮删掉了该资源、也没法在宿主里 inflate 模块自带的 vector，所以直接用 Canvas 画：
+     * 手柄 + 盖条 + 桶身描边框 + 两条竖槽，坐标系 24×24。
+     */
+    private static android.graphics.drawable.Drawable makeTrashDrawable(
+            android.widget.TextView tv) {
+        try {
+            boolean dark = isWorkspaceDark(tv.getContext());
+            int accent = dropTargetAccent(tv.getContext(), dark);
+            return new TrashDrawable(accent);
+        } catch (Throwable t) {
+            SafeHook.log("构造垃圾桶图标失败: " + t);
+            return null;
+        }
+    }
+
+    /** 原生垃圾桶图标（ic_uninstall_no_shadow）的自绘 Drawable。 */
+    private static final class TrashDrawable extends android.graphics.drawable.Drawable {
+        private final android.graphics.Paint mPaint =
+                new android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG);
+        private final android.graphics.Path mPath = new android.graphics.Path();
+        private final android.graphics.RectF mRect = new android.graphics.RectF();
+
+        TrashDrawable(int color) {
+            mPaint.setColor(color);
+            mPaint.setStyle(android.graphics.Paint.Style.FILL);
+        }
+
+        @Override
+        public void draw(android.graphics.Canvas canvas) {
+            android.graphics.Rect b = getBounds();
+            float s = Math.min(b.width(), b.height()) / 24f;
+            if (s <= 0f) {
+                return;
+            }
+            canvas.save();
+            canvas.translate(b.left, b.top);
+            canvas.scale(s, s);
+            // 手柄
+            canvas.drawRect(9f, 3f, 15f, 4.6f, mPaint);
+            // 盖条
+            canvas.drawRoundRect(4f, 4.4f, 20f, 6.4f, 1.2f, 1.2f, mPaint);
+            // 桶身描边（外框 + 内孔，even-odd）
+            mPath.reset();
+            mPath.setFillType(android.graphics.Path.FillType.EVEN_ODD);
+            mRect.set(6f, 6f, 18f, 20f);
+            mPath.addRoundRect(mRect, 2f, 2f, android.graphics.Path.Direction.CW);
+            mRect.set(7.4f, 7.4f, 16.6f, 18.6f);
+            mPath.addRoundRect(mRect, 1.2f, 1.2f, android.graphics.Path.Direction.CW);
+            canvas.drawPath(mPath, mPaint);
+            // 两条竖槽
+            canvas.drawRect(9f, 8.6f, 11f, 17.4f, mPaint);
+            canvas.drawRect(13f, 8.6f, 15f, 17.4f, mPaint);
+            canvas.restore();
+        }
+
+        @Override
+        public void setAlpha(int alpha) {
+            mPaint.setAlpha(alpha);
+            invalidateSelf();
+        }
+
+        @Override
+        public void setColorFilter(android.graphics.ColorFilter cf) {
+            mPaint.setColorFilter(cf);
+            invalidateSelf();
+        }
+
+        @Override
+        public int getOpacity() {
+            return android.graphics.PixelFormat.TRANSLUCENT;
+        }
+    }
+
+    /**
+     * 把单个拖放目标（ButtonDropTarget，TextView 子类）恢复成原生 Launcher3 的药丸样式。
+     *
+     * <p>作业帮把 {@code drop_target_text_size} 改成 73sp，并且从
+     * {@code DropTargetButtonBase} 里删掉了 padding(14dp) / drawablePadding(8dp)，
+     * 还把 {@code drop_target_frame} 的 2dp 描边和 28dp 圆角改没了、把
+     * {@code SecondaryDropTarget} 写死成 74dp 方块。只缩字号的话就剩一个很小的
+     * 图标+文字。这里按原生参数把这四样一起还原：
+     * <ul>
+     *   <li>文字 16sp、图标 16sp、图文间距 8dp</li>
+     *   <li>内边距 14dp（长宽恢复 wrap_content）</li>
+     *   <li>28dp 圆角药丸：常态透明 + 2dp 强调色描边，selected 时填充强调色</li>
+     * </ul>
+     */
+    private static void shrinkDropTarget(android.widget.TextView tv) {
+        final float d = tv.getResources().getDisplayMetrics().density;
+        try {
+            tv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 16f);
+        } catch (Throwable ignored) {
+        }
+        try {
+            int iconPx = Math.max(1, Math.round(TypedValue.applyDimension(
+                    TypedValue.COMPLEX_UNIT_SP, 16f,
+                    tv.getResources().getDisplayMetrics())));
+            try {
+                XposedHelpers.setIntField(tv, "mDrawableSize", iconPx);
+            } catch (Throwable ignored) {
+            }
+            Object dObj = XposedHelpers.getObjectField(tv, "mDrawable");
+            if (dObj instanceof android.graphics.drawable.Drawable) {
+                android.graphics.drawable.Drawable dr =
+                        (android.graphics.drawable.Drawable) dObj;
+                dr.setBounds(0, 0, iconPx, iconPx);
+                tv.setCompoundDrawablesRelative(dr, null, null, null);
+            }
+            tv.setCompoundDrawablePadding(Math.round(8f * d));
+        } catch (Throwable ignored) {
+        }
+        try {
+            // 文字颜色也按原生 drop_target_text 走：常态=accent（浅蓝），选中=hover 文字色（黑/白）。
+            // 不能用作业帮主题的 workspaceAccentColor —— 被他们改成了 #3bffffff 半透明白。
+            boolean dark = isWorkspaceDark(tv.getContext());
+            int accent = dropTargetAccent(tv.getContext(), dark);
+            int hoverText = sysColor(tv.getContext(),
+                    dark ? "system_neutral1_0" : "system_neutral1_1000",
+                    dark ? 0xffffffff : 0xff000000);
+            tv.setTextColor(new android.content.res.ColorStateList(
+                    new int[][]{{android.R.attr.state_selected}, {}},
+                    new int[]{hoverText, accent}));
+        } catch (Throwable ignored) {
+        }
+        try {
+            int pad = Math.round(14f * d);
+            tv.setPadding(pad, pad, pad, pad);
+        } catch (Throwable ignored) {
+        }
+        try {
+            android.view.ViewGroup.LayoutParams lp = tv.getLayoutParams();
+            if (lp != null && (lp.width > 0 || lp.height > 0)) {
+                lp.width = android.view.ViewGroup.LayoutParams.WRAP_CONTENT;
+                lp.height = android.view.ViewGroup.LayoutParams.WRAP_CONTENT;
+                tv.setLayoutParams(lp);
+            }
+        } catch (Throwable ignored) {
+        }
+        try {
+            boolean darkBg = isWorkspaceDark(tv.getContext());
+            int accent = dropTargetAccent(tv.getContext(), darkBg);
+            int radius = Math.round(28f * d);
+            int stroke = Math.max(1, Math.round(2f * d));
+            android.graphics.drawable.GradientDrawable normal =
+                    new android.graphics.drawable.GradientDrawable();
+            normal.setShape(android.graphics.drawable.GradientDrawable.RECTANGLE);
+            normal.setColor(0x00000000);
+            normal.setCornerRadius(radius);
+            normal.setStroke(stroke, accent);
+            android.graphics.drawable.GradientDrawable hover =
+                    new android.graphics.drawable.GradientDrawable();
+            hover.setShape(android.graphics.drawable.GradientDrawable.RECTANGLE);
+            hover.setColor(accent);
+            hover.setCornerRadius(radius);
+            android.graphics.drawable.StateListDrawable bg =
+                    new android.graphics.drawable.StateListDrawable();
+            bg.addState(new int[]{android.R.attr.state_selected}, hover);
+            bg.addState(new int[0], normal);
+            tv.setBackground(bg);
+        } catch (Throwable ignored) {
+        }
+    }
+
+    /** 当前桌面主题是不是暗色（原生 LauncherTheme.Dark 的 isWorkspaceDarkText=true）。 */
+    private static boolean isWorkspaceDark(android.content.Context ctx) {
+        try {
+            int attr = resId(ctx, "isWorkspaceDarkText", "attr");
+            if (attr != 0) {
+                TypedValue v = new TypedValue();
+                if (ctx.getTheme().resolveAttribute(attr, v, true)) {
+                    return v.data != 0;
+                }
+            }
+        } catch (Throwable ignored) {
+        }
+        return false;
+    }
+
+    /** 按名字读 framework 里的原生颜色（system_accent1_100 等），读不到用兜底值。 */
+    private static int sysColor(android.content.Context ctx, String name, int fallback) {
+        try {
+            int id = ctx.getResources().getIdentifier(name, "color", "android");
+            if (id != 0) {
+                return ctx.getColor(id);
+            }
+        } catch (Throwable ignored) {
+        }
+        return fallback;
+    }
+
+    /**
+     * 原生药丸的描边/填充/文字强调色：亮色主题 = system_accent1_100(#ffc1e8ff)，
+     * 暗色主题 = system_accent2_600(#ff4e616c)。
+     *
+     * <p>必须直接取 framework 颜色，不能解析作业帮主题的 workspaceAccentColor：
+     * 作业帮把 workspace_accent_color_light/dark 改成了 #3bffffff（23% 白），
+     * 照它画出来药丸几乎透明，不是原生那种浅蓝扁药丸。
+     */
+    private static int dropTargetAccent(android.content.Context ctx, boolean dark) {
+        return sysColor(ctx,
+                dark ? "system_accent2_600" : "system_accent1_100",
+                dark ? 0xff4e616c : 0xffc1e8ff);
+    }
+
+    /** fragmentShow 执行中标志：用于拦它内部同步调用的 goToState(NORMAL)。 */
+    private static boolean sInMyAppFragmentShow = false;
+
+    /**
+     * 拦掉 {@code MyAppFragment.fragmentShow()} 里的 {@code goToState(NORMAL)}。
+     *
+     * <p>作业帮在 SDK==31 时写死：fragmentShow() 里只要当前状态不是 OVERVIEW 就
+     * {@code goToState(NORMAL)}。打开抽屉时我们（或作业帮自己的手势）会切到 ViewPager
+     * 的「我的应用」页（索引 count-1），ViewPager 的页面回调随即调 fragmentShow ——
+     * 此时状态已经是 ALL_APPS，这一句把刚打开的抽屉当场切回 NORMAL：表现就是
+     * 「上拉/下拉抽屉闪一下又关上」。只在 fragmentShow 同步执行窗口内、目标是 NORMAL
+     * 时才拦，用户按返回键等其它关闭路径不受影响。
+     */
+    private static void hookMyAppFragmentGuard(ClassLoader cl) {
+        try {
+            Class<?> frag = XposedHelpers.findClass(
+                    "com.zuoyebang.iot.pad.launcher.mysubject.presentation.fragment"
+                            + ".MyAppFragment", cl);
+            XposedHelpers.findAndHookMethod(frag, "fragmentShow", new SafeHook() {
+                @Override
+                protected void safeBefore(MethodHookParam param) {
+                    sInMyAppFragmentShow = true;
+                }
+
+                @Override
+                protected void safeAfter(MethodHookParam param) {
+                    sInMyAppFragmentShow = false;
+                }
+            });
+            Class<?> sm = XposedHelpers.findClass(
+                    "com.android.launcher3.statemanager.StateManager", cl);
+            Class<?> base = XposedHelpers.findClass(
+                    "com.android.launcher3.statemanager.BaseState", cl);
+            final Class<?> ls = XposedHelpers.findClass(
+                    "com.android.launcher3.LauncherState", cl);
+            XposedHelpers.findAndHookMethod(sm, "goToState", base, new SafeHook() {
+                @Override
+                protected void safeBefore(MethodHookParam param) {
+                    if (!sInMyAppFragmentShow) {
+                        return;
+                    }
+                    Object normal = XposedHelpers.getStaticObjectField(ls, "NORMAL");
+                    if (param.args[0] == normal) {
+                        SafeHook.log("原生抽屉: 忽略 MyAppFragment.fragmentShow "
+                                + "里的 goToState(NORMAL)");
+                        param.setResult(null);
+                    }
+                }
+            });
+            SafeHook.log("MyAppFragment 自动回 NORMAL 守卫已挂上");
+        } catch (Throwable t) {
+            SafeHook.log("MyAppFragment 守卫 hook 失败: " + t);
+        }
+    }
+
+    /**
+     * 拦截作业帮主页的 {@code MyAppRootView.slideToSubjectTab()}。
+     *
+     * <p>这个方法把主页 ViewPager 切到 {@code childCount - 2}（即「作业辅导」），
+     * 是作业帮处理左滑手势的兜底。抽屉收起后 {@code custom_container} 恢复
+     * VISIBLE，残留的抬手事件会触发它，表现就是「返回抽屉后跳到作业辅导，
+     * 而不是原来那一页」。离开抽屉的 1.5 秒内把它拦掉。
+     */
+    private static void hookZybSubjectTabGuard(ClassLoader cl) {
+        try {
+            Class<?> root = XposedHelpers.findClass(
+                    "com.zuoyebang.iot.pad.launcher.mysubject.presentation.view.MyAppRootView",
+                    cl);
+            XposedHelpers.findAndHookMethod(root, "slideToSubjectTab", new SafeHook() {
+                @Override
+                protected void safeBefore(MethodHookParam param) {
+                    if (SystemClock.uptimeMillis() < sPagerGuardUntil) {
+                        SafeHook.log("主页切页: 忽略 slideToSubjectTab（抽屉返回还原页面中）");
+                        param.setResult(null);
+                    }
+                }
+            });
+            SafeHook.log("主页切页守卫已挂上");
+        } catch (Throwable t) {
+            SafeHook.log("主页切页守卫 hook 失败: " + t);
+        }
+    }
+
+    /** 沿 Workspace 的父链找到作业帮主页的 ViewPager（BugFixViewPager）。 */
+    private static View findLauncherPager(Object launcher) {
+        try {
+            Object ws = XposedHelpers.callMethod(launcher, "getWorkspace");
+            if (!(ws instanceof View)) {
+                return null;
+            }
+            ViewParent p = ((View) ws).getParent();
+            while (p != null) {
+                if (p instanceof View && p.getClass().getName().contains("ViewPager")) {
+                    return (View) p;
+                }
+                p = (p instanceof View) ? ((View) p).getParent() : null;
+            }
+        } catch (Throwable ignored) {
+        }
+        return null;
+    }
+
+    private static void applyPagerItem(View pager, int item) {
+        try {
+            Object adapter = XposedHelpers.callMethod(pager, "getAdapter");
+            int count = adapter == null ? -1
+                    : (Integer) XposedHelpers.callMethod(adapter, "getCount");
+            if (count > 0 && item >= 0 && item < count) {
+                XposedHelpers.callMethod(pager, "setCurrentItem", item, false);
+            }
+        } catch (Throwable ignored) {
+        }
+    }
+
+    /** 离开抽屉后把主页 ViewPager 还原到进入前那一页。 */
+    private static void restoreLauncherPager(android.app.Activity launcher) {
+        final int saved = sPagerSavedIndex;
+        sPagerSavedIndex = -1;
+        if (saved < 0) {
+            return;
+        }
+        try {
+            final View pager = findLauncherPager(launcher);
+            if (pager == null) {
+                SafeHook.log("原生抽屉: 还原页面失败，没找到 ViewPager");
+                return;
+            }
+            sPagerGuardUntil = SystemClock.uptimeMillis() + 1500L;
+            applyPagerItem(pager, saved);
+            pager.postDelayed(new Runnable() {
+                @Override
+                public void run() {
+                    applyPagerItem(pager, saved);
+                }
+            }, 80L);
+            pager.postDelayed(new Runnable() {
+                @Override
+                public void run() {
+                    applyPagerItem(pager, saved);
+                }
+            }, 260L);
+            SafeHook.log("原生抽屉: 离开后还原页面 -> " + saved);
+        } catch (Throwable t) {
+            SafeHook.log("原生抽屉: 还原页面失败: " + t);
+        }
+    }
+
+    /** 抽屉打开时在 apps_view 下面铺一层当前系统壁纸（放在 apps_view 前一个 child）。 */
+    private static void showDrawerWallpaper(android.app.Activity launcher, View apps) {
+        try {
+            boolean on = Config.sysBool(launcher, "se_drawer_wallpaper", true);
+            if (!on) {
+                hideDrawerWallpaper(launcher);
+                return;
+            }
+            hideDrawerWallpaper(launcher);
+            Drawable wp = null;
+            try {
+                android.app.WallpaperManager wm =
+                        android.app.WallpaperManager.getInstance(launcher);
+                if (wm != null) {
+                    try {
+                        wp = wm.getDrawable();
+                    } catch (Throwable ignored) {
+                    }
+                    if (wp == null) {
+                        try {
+                            wp = wm.peekDrawable();
+                        } catch (Throwable ignored) {
+                        }
+                    }
+                }
+            } catch (Throwable t) {
+                SafeHook.log("抽屉壁纸: 取系统壁纸失败: " + t);
+            }
+            if (wp == null) {
+                SafeHook.log("抽屉壁纸: 系统壁纸为空，跳过");
+                return;
+            }
+            ViewParent parent = apps.getParent();
+            if (!(parent instanceof ViewGroup)) {
+                return;
+            }
+            ViewGroup drag = (ViewGroup) parent;
+            android.widget.ImageView iv = new android.widget.ImageView(launcher);
+            iv.setScaleType(android.widget.ImageView.ScaleType.CENTER_CROP);
+            iv.setImageDrawable(wp);
+            iv.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
+            int idx = drag.indexOfChild(apps);
+            if (idx < 0) {
+                idx = 0;
+            }
+            drag.addView(iv, idx, new ViewGroup.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.MATCH_PARENT));
+            sDrawerWallpaper = iv;
+            SafeHook.log("抽屉壁纸: 已铺在 apps_view 下方 idx=" + idx);
+        } catch (Throwable t) {
+            SafeHook.log("抽屉壁纸: 显示失败: " + t);
+        }
+    }
+
+    private static void hideDrawerWallpaper(android.app.Activity launcher) {
+        try {
+            if (sDrawerWallpaper != null) {
+                ViewParent p = sDrawerWallpaper.getParent();
+                if (p instanceof ViewGroup) {
+                    ((ViewGroup) p).removeView(sDrawerWallpaper);
+                }
+                sDrawerWallpaper = null;
+            }
+        } catch (Throwable ignored) {
+        }
+    }
+
+    /**
+     * 往作业帮抽屉里补回被删掉的搜索框。
+     *
+     * <p>作业帮把 {@code layout/all_apps.xml} 里的
+     * {@code <include layout="@layout/search_container_all_apps"/>} 整段删了，
+     * 还把 {@code AllAppsContainerView} 的 {@code mSearchContainer} 字段去掉；
+     * 但 {@code AppsSearchContainerLayout} / {@code AllAppsSearchBarController} /
+     * {@code DefaultAppSearchAlgorithm} 这些类都还在。这里用反射 new 一个
+     * {@code AppsSearchContainerLayout}，按原生属性配好样式，加进 apps_view
+     * （RelativeLayout）并调 {@code initializeSearch(appsView)}，布局里原本就留着的
+     * {@code layout_below=@id/search_container_all_apps} 会让 header 和列表自动排到
+     * 搜索框下面。
+     */
+    private static void ensureNativeSearchBar(View apps) {
+        if (apps == null) {
+            return;
+        }
+        try {
+            Context ctx = apps.getContext();
+            if (ctx == null) {
+                return;
+            }
+            int sid = idOf(ctx, "search_container_all_apps");
+            if (sid == 0) {
+                return;
+            }
+            if (apps.findViewById(sid) != null) {
+                return;
+            }
+            Object rv = null;
+            try {
+                rv = XposedHelpers.callMethod(apps, "getActiveRecyclerView");
+            } catch (Throwable ignored) {
+            }
+            if (rv == null) {
+                // RecyclerView 还没建好时先不注入，onMeasure 会 NPE；等下次 onResume/重绑再补
+                return;
+            }
+            Class<?> cls = XposedHelpers.findClassIfExists(
+                    "com.android.launcher3.allapps.search.AppsSearchContainerLayout",
+                    ctx.getClassLoader());
+            if (cls == null) {
+                SafeHook.log("搜索框注入: 找不到 AppsSearchContainerLayout");
+                return;
+            }
+            View sv = (View) XposedHelpers.newInstance(cls, ctx);
+            sv.setId(sid);
+            float d = ctx.getResources().getDisplayMetrics().density;
+            if (sv instanceof android.widget.TextView) {
+                android.widget.TextView tv = (android.widget.TextView) sv;
+                tv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 16f);
+                try {
+                    TypedValue a = new TypedValue();
+                    boolean ok = ctx.getTheme().resolveAttribute(
+                            android.R.attr.textColorPrimary, a, true);
+                    if (ok) {
+                        tv.setTextColor(a.resourceId != 0
+                                ? ctx.getColor(a.resourceId) : a.data);
+                    }
+                } catch (Throwable ignored) {
+                }
+                tv.setHintTextColor(0x99000000);
+                tv.setGravity(Gravity.CENTER);
+                tv.setSingleLine(true);
+                tv.setMaxLines(1);
+                tv.setHorizontallyScrolling(true);
+                tv.setFocusableInTouchMode(true);
+                tv.setSaveEnabled(false);
+                tv.setImeOptions(0x10000003);
+                tv.setInputType(0x00082001);
+                tv.setPadding((int) (8 * d), 0, (int) (8 * d), 0);
+                tv.setElevation(d);
+                String hint = null;
+                try {
+                    int hid = resId(ctx, "all_apps_search_bar_hint", "string");
+                    if (hid != 0) {
+                        hint = ctx.getResources().getString(hid);
+                    }
+                } catch (Throwable ignored) {
+                }
+                if (hint == null || hint.trim().length() == 0
+                        || "Search apps".equalsIgnoreCase(hint.trim())
+                        || "Search".equalsIgnoreCase(hint.trim())) {
+                    // 作业帮把资源里的中文删了，all_apps_search_bar_hint 取到的是英文
+                    // 「Search apps」；界面是中文的，统一显示中文提示。
+                    hint = "搜索应用";
+                }
+                try {
+                    int iconId = resId(ctx, "ic_allapps_search", "drawable");
+                    Class<?> util = XposedHelpers.findClassIfExists(
+                            "com.android.launcher3.Utilities", ctx.getClassLoader());
+                    Object cs = null;
+                    if (util != null && iconId != 0) {
+                        cs = XposedHelpers.callStaticMethod(util, "prefixTextWithIcon",
+                                ctx, iconId, hint);
+                    }
+                    tv.setHint(cs instanceof CharSequence ? (CharSequence) cs : hint);
+                } catch (Throwable t) {
+                    tv.setHint(hint);
+                }
+            }
+            int bgId = resId(ctx, "bg_all_apps_searchbox", "drawable");
+            if (bgId != 0) {
+                sv.setBackgroundResource(bgId);
+            }
+            int h = 0;
+            try {
+                int hid = resId(ctx, "all_apps_search_bar_field_height", "dimen");
+                if (hid != 0) {
+                    h = ctx.getResources().getDimensionPixelSize(hid);
+                }
+            } catch (Throwable ignored) {
+            }
+            if (h <= 0) {
+                h = (int) (48 * d);
+            }
+            android.widget.RelativeLayout.LayoutParams lp =
+                    new android.widget.RelativeLayout.LayoutParams(
+                            ViewGroup.LayoutParams.MATCH_PARENT, h);
+            lp.addRule(android.widget.RelativeLayout.CENTER_HORIZONTAL,
+                    android.widget.RelativeLayout.TRUE);
+            ViewGroup parent = (ViewGroup) apps;
+            int idx = parent.getChildCount();
+            int fscId = idOf(ctx, "fast_scroller");
+            if (fscId != 0) {
+                View fsc = parent.findViewById(fscId);
+                if (fsc != null) {
+                    int fi = parent.indexOfChild(fsc);
+                    if (fi >= 0) {
+                        idx = fi;
+                    }
+                }
+            }
+            parent.addView(sv, idx, lp);
+            XposedHelpers.callMethod(sv, "initializeSearch", apps);
+            try {
+                Object store = XposedHelpers.callMethod(apps, "getAppsStore");
+                if (store != null) {
+                    XposedHelpers.callMethod(store, "addUpdateListener", sv);
+                }
+            } catch (Throwable ignored) {
+            }
+            styleAospSearchBox(sv);
+            SafeHook.log("搜索框注入: 已补回 search_container_all_apps h=" + h + " idx=" + idx);
+        } catch (Throwable t) {
+            SafeHook.log("搜索框注入失败: " + t);
+        }
+    }
+
+    private static void hookDeleteDropTarget(ClassLoader cl) {
+        try {
+            Class<?> ddt = XposedHelpers.findClass(
+                    "com.android.launcher3.DeleteDropTarget", cl);
+            Class<?> itemInfo = XposedHelpers.findClass(
+                    "com.android.launcher3.model.data.ItemInfo", cl);
+            XposedHelpers.findAndHookMethod(ddt, "supportsDrop", itemInfo,
+                    new SafeHook() {
+                        @Override
+                        protected void safeAfter(MethodHookParam param) {
+                            if (Boolean.TRUE.equals(param.getResult())) {
+                                return;   // 原生已经放行
+                            }
+                            Object info = param.args[0];
+                            if (info == null) {
+                                return;
+                            }
+                            try {
+                                int id = XposedHelpers.getIntField(info, "id");
+                                int itemType = XposedHelpers.getIntField(info, "itemType");
+                                int container = XposedHelpers.getIntField(info, "container");
+                                if (canRemoveItem(id, itemType, container)) {
+                                    param.setResult(Boolean.TRUE);
+                                }
+                            } catch (Throwable ignored) {
+                                // 字段取不到就维持原生结果
+                            }
+                        }
+                    });
+            SafeHook.log("删除目标已放开（微件/快捷方式可拖到顶部移除）");
+        } catch (Throwable t) {
+            SafeHook.log("删除目标放开失败: " + t);
+        }
+    }
+
+    /**
+     * 判断这个 item 能不能被删除。规则与 Arashi 1.5.1 的
+     * {@code LauncherShortcutRemovalHooks.canRemove} 一致。
+     *
+     * <p>itemType 取值（{@code ItemInfo}）：
+     * 0 应用 / 1 快捷方式 / 2 文件夹 / 4 微件 / 5 自定义微件 / 6 深链。
+     * 允许 0 / 1 / 4 / 5 / 6：桌面应用图标、快捷方式、微件、深链都能拖到「移除」。
+     */
+    private static boolean canRemoveItem(int id, int itemType, int container) {
+        if (id == -1) {
+            return false;
+        }
+        // -100 桌面 / -101 热座 / >= 0 文件夹内
+        if (container == -100 || container == -101 || container >= 0) {
+            // 0 应用 / 1 快捷方式 / 4 微件 / 5 自定义微件 / 6 深链
+            return itemType == 0 || itemType == 1 || itemType == 4 || itemType == 5 || itemType == 6;
+        }
+        return false;
+    }
+
+    /**
+     * 应用抽屉入口（{@code ACTION_ALL_APPS}）。
+     *
+     * <p>AOSP 的 {@code Launcher.onNewIntent} 里有一段 {@code ACTION_ALL_APPS} 分支，
+     * 作业帮删了。而 {@code LauncherActivity} 自己覆写了 {@code onNewIntent}
+     * 且不回调父类，所以两层都要挂。
+     *
+     * <p>入口补回来了，走的是补全后的原生 {@code LauncherState.ALL_APPS}
+     * （见 {@link #hookNativeAllApps}），只有原生打开失败时才回退到
+     * {@link AppDrawer} 自绘抽屉。
+     */
+    private static void hookAllAppsEntry(final ClassLoader cl) {
+        final SafeHook entry = new SafeHook() {
+            @Override
+            protected void safeAfter(MethodHookParam param) {
+                android.content.Intent it = (android.content.Intent) param.args[0];
+                if (it == null
+                        || !android.content.Intent.ACTION_ALL_APPS.equals(it.getAction())) {
+                    return;
+                }
+                openAllApps(param.thisObject);
+            }
+        };
+        boolean ok = false;
+        try {
+            Class<?> act = XposedHelpers.findClass(
+                    "com.zuoyebang.iot.pad.launcher.LauncherActivity", cl);
+            XposedHelpers.findAndHookMethod(act, "onNewIntent",
+                    android.content.Intent.class, entry);
+            ok = true;
+        } catch (Throwable t) {
+            SafeHook.log("应用抽屉入口（Activity 层）失败: " + t);
+        }
+        try {
+            Class<?> launcher = XposedHelpers.findClass("com.android.launcher3.Launcher", cl);
+            XposedHelpers.findAndHookMethod(launcher, "onNewIntent",
+                    android.content.Intent.class, entry);
+            ok = true;
+        } catch (Throwable t) {
+            SafeHook.log("应用抽屉入口（Launcher 层）失败: " + t);
+        }
+        if (ok) {
+            SafeHook.log("应用抽屉入口已挂上（ACTION_ALL_APPS）");
+        }
+
+        // 临时验证通道：se_allapps_test=1 时，进桌面 2.5 秒后自动打开一次。
+        try {
+            Class<?> launcher2 = XposedHelpers.findClass("com.android.launcher3.Launcher", cl);
+            XposedHelpers.findAndHookMethod(launcher2, "onResume", new SafeHook() {
+                @Override
+                protected void safeAfter(MethodHookParam param) {
+                    final Object self = param.thisObject;
+                    if (!(self instanceof android.app.Activity)) {
+                        return;
+                    }
+                    ((android.app.Activity) self).getWindow().getDecorView()
+                            .postDelayed(new Runnable() {
+                                @Override
+                                public void run() {
+                                    try {
+                                        android.content.Context ctx =
+                                                (android.content.Context) self;
+                                        int on = android.provider.Settings.System.getInt(
+                                                ctx.getContentResolver(),
+                                                "se_allapps_test", 0);
+                                        if (on == 1) {
+                                            openAllApps(self);
+                                        }
+                                    } catch (Throwable ignored) {
+                                    }
+                                }
+                            }, 2500L);
+                }
+            });
+        } catch (Throwable t) {
+            SafeHook.log("应用抽屉验证通道失败: " + t);
+        }
+    }
+
+    /**
+     * 桌面底部上滑打开应用抽屉。
+     *
+     * <p>AOSP 里这个手势由 {@code AllAppsSwipeController} 处理，作业帮的
+     * {@code createTouchControllers()} 里其实还在 new 它，但 Workspace 先一步
+     * 把竖直滑动当成翻页吃掉了，事件根本传不到 controller。
+     *
+     * <p>所以不挂在 Workspace 上，改从 Activity 的 {@code dispatchTouchEvent}
+     * 最高层旁听：<b>不改动事件分发</b>，只在「从屏幕下部起手、快速向上划、
+     * 基本竖直」时把抽屉拉起来。判定用 {@code getRawX/getRawY}（窗口坐标），
+     * 不受各个 View 自己 transform 的影响。
+     */
+    private static float sDownX;
+    private static float sDownY;
+    private static long sDownTime;
+    private static boolean sSwiping;
+
+    private static void hookAllAppsGesture(final ClassLoader cl) {
+        try {
+            Class<?> launcher = XposedHelpers.findClass("com.android.launcher3.Launcher", cl);
+            XposedHelpers.findAndHookMethod(launcher, "dispatchTouchEvent",
+                    android.view.MotionEvent.class, new SafeHook() {
+                        @Override
+                        protected void safeBefore(MethodHookParam param) {
+                            if (!(param.thisObject instanceof android.app.Activity)) {
+                                return;
+                            }
+                            android.app.Activity act = (android.app.Activity) param.thisObject;
+                            if (AppDrawer.isShowing(act) || isNativeAllAppsOpen(act)) {
+                                return;
+                            }
+                            android.view.MotionEvent ev =
+                                    (android.view.MotionEvent) param.args[0];
+                            if (ev == null) {
+                                return;
+                            }
+                            int action = ev.getActionMasked();
+                            if (action == android.view.MotionEvent.ACTION_DOWN) {
+                                sDownX = ev.getRawX();
+                                sDownY = ev.getRawY();
+                                sDownTime = ev.getEventTime();
+                                sSwiping = true;
+                                return;
+                            }
+                            if (action != android.view.MotionEvent.ACTION_UP
+                                    && action != android.view.MotionEvent.ACTION_CANCEL) {
+                                return;
+                            }
+                            boolean wasSwiping = sSwiping;
+                            sSwiping = false;
+                            if (!wasSwiping || action == android.view.MotionEvent.ACTION_CANCEL) {
+                                return;
+                            }
+                            float dy = ev.getRawY() - sDownY;
+                            float dx = Math.abs(ev.getRawX() - sDownX);
+                            long dt = ev.getEventTime() - sDownTime;
+                            float d = act.getResources().getDisplayMetrics().density;
+                            int h = act.getResources().getDisplayMetrics().heightPixels;
+                            // 起手点必须在屏幕下部（避开桌面卡片区），
+                            // 向上划够远、够快、方向基本竖直。
+                            if (sDownY > h * 0.76f
+                                    && dy < -90 * d
+                                    && dx < Math.abs(dy) * 0.7f
+                                    && dt < 700) {
+                                if (openAllApps(act)) {
+                                    param.setResult(true);
+                                }
+                            }
+                        }
+                    });
+            SafeHook.log("应用抽屉上滑手势已挂上");
+        } catch (Throwable t) {
+            SafeHook.log("应用抽屉上滑手势失败: " + t);
+        }
+    }
+
+    /** 抽屉开着时按返回键先收起抽屉，不退出桌面。 */
+    private static void hookAllAppsBack(final ClassLoader cl) {
+        try {
+            Class<?> launcher = XposedHelpers.findClass("com.android.launcher3.Launcher", cl);
+            XposedHelpers.findAndHookMethod(launcher, "onBackPressed", new SafeHook() {
+                @Override
+                protected void safeBefore(MethodHookParam param) {
+                    if (!(param.thisObject instanceof android.app.Activity)) {
+                        return;
+                    }
+                    android.app.Activity act = (android.app.Activity) param.thisObject;
+                    if (AppDrawer.dismiss(act)) {
+                        param.setResult(null);
+                        return;
+                    }
+                    if (isNativeAllAppsOpen(act)) {
+                        closeNativeAllApps(act);
+                        param.setResult(null);
+                    }
+                }
+            });
+        } catch (Throwable t) {
+            SafeHook.log("应用抽屉返回键失败: " + t);
+        }
+    }
+
+    /**
+     * 打开应用抽屉：优先走原生 AllApps 状态机（这样抽屉里的图标长按后是原生
+     * {@code ItemLongClickListener.INSTANCE_ALL_APPS → Workspace.beginDragShared}，
+     * 能直接拖到桌面落格）；原生出不来才退回模块自绘的 {@link AppDrawer}。
+     */
+    private static boolean openAllApps(Object launcher) {
+        if (!(launcher instanceof android.app.Activity)) {
+            return false;
+        }
+        android.app.Activity act = (android.app.Activity) launcher;
+        if (openNativeAllApps(act)) {
+            return true;
+        }
+        try {
+            AppDrawer.show(act);
+            return true;
+        } catch (Throwable t) {
+            SafeHook.log("打开应用抽屉失败: " + t);
+            return false;
+        }
+    }
+
+    // ==================== 原生 AllApps 抽屉补全 ====================
+
+    private static final String CLS_ALL_APPS_CONTAINER =
+            "com.android.launcher3.allapps.AllAppsContainerView";
+    private static final String CLS_LAUNCHER_ALL_APPS =
+            "com.android.launcher3.allapps.LauncherAllAppsContainerView";
+    private static final String CLS_ALL_APPS_TRANSITION =
+            "com.android.launcher3.allapps.AllAppsTransitionController";
+    private static final String CLS_LAUNCHER_STATE =
+            "com.android.launcher3.LauncherState";
+
+    /** 记录原生抽屉打开前被我们隐藏的作业帮主界面（custom_container）。 */
+    private static final java.util.Map<View, Boolean> ZYB_CUSTOM_HIDDEN =
+            java.util.Collections.synchronizedMap(
+                    new java.util.WeakHashMap<View, Boolean>());
+
+    /** 按资源包名查 id，查不到再用宿主包名兜底（兼容原生 AOSP 第三方改包名桌面）。 */
+    private static int resId(android.content.Context ctx, String name, String type) {
+        try {
+            android.content.res.Resources r = ctx.getResources();
+            int id = r.getIdentifier(name, type, sResPkg);
+            if (id == 0) {
+                id = r.getIdentifier(name, type, PKG);
+            }
+            if (id == 0 && !PKG.equals(ctx.getPackageName())) {
+                id = r.getIdentifier(name, type, ctx.getPackageName());
+            }
+            return id;
+        } catch (Throwable t) {
+            return 0;
+        }
+    }
+
+    private static int idOf(android.content.Context ctx, String name) {
+        return resId(ctx, name, "id");
+    }
+
+    /**
+     * 补全作业帮拆掉的原生 AllApps 抽屉。
+     *
+     * <p>反编译确认作业帮没有改 AOSP 的 AllApps 数据/适配器逻辑，只是把它藏起来并拆了几处：
+     * <ol>
+     *   <li>{@code launcher.xml} 里 {@code @id/apps_view} 那个 include 被改成
+     *       {@code layout_height=1dp + visibility=gone}，而且被挪到 DragLayer 最底层
+     *       （原生在 ScrimView 之后、最上层）；</li>
+     *   <li>{@code LauncherAllAppsContainerView.setVisibility(int)} 写死
+     *       {@code super.setVisibility(GONE)}；</li>
+     *   <li>{@code AllAppsContainerView.onFinishInflate()} 删掉了
+     *       {@code rebindAdapters(mUsingTabs, true)}，RecyclerView/适配器一直是 null；</li>
+     *   <li>{@code AllAppsTransitionController.setProgress(float)} 删掉了
+     *       {@code mAppsView.setTranslationY(mShiftRange * progress)}，
+     *       {@code setStateWithAnimation} 删掉了 {@code builder.add(anim)}。</li>
+     * </ol>
+     * 这里按顺序在模块里补回这四刀，并补上作业帮主界面（custom_container）的显隐管理。
+     */
+    private static void hookNativeAllApps(final ClassLoader cl) {
+        final Class<?> launcherCls =
+                XposedHelpers.findClassIfExists("com.android.launcher3.Launcher", cl);
+        final Class<?> aacCls = XposedHelpers.findClassIfExists(CLS_ALL_APPS_CONTAINER, cl);
+        final Class<?> laacCls = XposedHelpers.findClassIfExists(CLS_LAUNCHER_ALL_APPS, cl);
+        final Class<?> atcCls = XposedHelpers.findClassIfExists(CLS_ALL_APPS_TRANSITION, cl);
+        if (launcherCls == null || aacCls == null) {
+            SafeHook.log("原生抽屉补全: 找不到 AllApps 类，跳过");
+            return;
+        }
+
+        // 1) onFinishInflate 之后补 rebindAdapters(false, true)
+        try {
+            XposedHelpers.findAndHookMethod(aacCls, "onFinishInflate", new SafeHook() {
+                @Override
+                protected void safeAfter(MethodHookParam param) {
+                    Object self = param.thisObject;
+                    try {
+                        Object rv = XposedHelpers.callMethod(self, "getActiveRecyclerView");
+                        if (rv != null) {
+                            return;
+                        }
+                    } catch (Throwable ignored) {
+                    }
+                    try {
+                        XposedHelpers.callMethod(self, "rebindAdapters", false, true);
+                        restoreSetupHeader((View) self);
+                        ensureNativeSearchBar((View) self);
+                        Object rv = XposedHelpers.callMethod(self, "getActiveRecyclerView");
+                        SafeHook.log("原生抽屉补全: rebindAdapters 完成，RecyclerView=" + rv);
+                    } catch (Throwable t) {
+                        SafeHook.log("原生抽屉补全: rebindAdapters 失败: " + t);
+                    }
+                }
+            });
+        } catch (Throwable t) {
+            SafeHook.log("原生抽屉补全: hook onFinishInflate 失败: " + t);
+        }
+
+        // 2) 解除 LauncherAllAppsContainerView.setVisibility 写死的 GONE
+        if (laacCls != null) {
+            try {
+                XposedHelpers.findAndHookMethod(laacCls, "setVisibility", int.class,
+                        new SafeHook() {
+                            @Override
+                            protected void safeBefore(MethodHookParam param) {
+                                View v = (View) param.thisObject;
+                                int vis = (Integer) param.args[0];
+                                SafeHook.log("原生抽屉: setVisibility(" + vis + ")");
+                                applyRawVisibility(v, vis);
+                                param.setResult(null);
+                            }
+                        });
+            } catch (Throwable t) {
+                SafeHook.log("原生抽屉补全: hook setVisibility 失败: " + t);
+            }
+        }
+
+        // 3) setupViews 之后修 apps_view 的尺寸/初始状态/层级
+        try {
+            XposedHelpers.findAndHookMethod(launcherCls, "setupViews", new SafeHook() {
+                @Override
+                protected void safeAfter(MethodHookParam param) {
+                    fixNativeAppsView((android.app.Activity) param.thisObject, true);
+                    ensureAllAppsHandler((android.app.Activity) param.thisObject);
+                }
+            });
+        } catch (Throwable t) {
+            SafeHook.log("原生抽屉补全: hook setupViews 失败: " + t);
+        }
+        // 作业帮把 Launcher.collectStateHandlers 里的 getAllAppsController() 删了，
+        // 状态机切换时 AllAppsTransitionController 的 setProgress/setAlphas 根本不会被调。
+        try {
+            XposedHelpers.findAndHookMethod(launcherCls, "collectStateHandlers",
+                    java.util.List.class, new SafeHook() {
+                        @Override
+                        protected void safeAfter(MethodHookParam param) {
+                            try {
+                                java.util.List<?> out = (java.util.List<?>) param.args[0];
+                                Object ctrl = XposedHelpers.callMethod(
+                                        param.thisObject, "getAllAppsController");
+                                if (out != null && ctrl != null && !out.contains(ctrl)) {
+                                    ((java.util.List<Object>) out).add(0, ctrl);
+                                    SafeHook.log("原生抽屉补全: 已把 AllAppsTransitionController "
+                                            + "加回状态处理器");
+                                }
+                            } catch (Throwable t) {
+                                SafeHook.log("原生抽屉补全: 补状态处理器失败: " + t);
+                            }
+                        }
+                    });
+        } catch (Throwable t) {
+            SafeHook.log("原生抽屉补全: hook collectStateHandlers 失败: " + t);
+        }
+        // 有些设备 setupViews 之后还会再 setInsets/onResume 重置布局，这里兜一下（不动当前动画状态）
+        try {
+            XposedHelpers.findAndHookMethod(launcherCls, "onResume", new SafeHook() {
+                @Override
+                protected void safeAfter(MethodHookParam param) {
+                    if (param.thisObject instanceof android.app.Activity) {
+                        fixNativeAppsView((android.app.Activity) param.thisObject, false);
+                        ensureAllAppsHandler((android.app.Activity) param.thisObject);
+                    }
+                }
+            });
+        } catch (Throwable ignored) {
+        }
+
+        // 4) AllAppsTransitionController.setProgress 补 translationY
+        if (atcCls != null) {
+            try {
+                XposedHelpers.findAndHookMethod(atcCls, "setProgress", float.class,
+                        new SafeHook() {
+                            @Override
+                            protected void safeAfter(MethodHookParam param) {
+                                Object self = param.thisObject;
+                                try {
+                                    Object apps = XposedHelpers.getObjectField(self, "mAppsView");
+                                    if (!(apps instanceof View)) {
+                                        return;
+                                    }
+                                    float progress = XposedHelpers.getFloatField(self, "mProgress");
+                                    float range = XposedHelpers.getFloatField(self, "mShiftRange");
+                                    ((View) apps).setTranslationY(range * progress);
+                                    SafeHook.log("原生抽屉: setProgress=" + progress
+                                            + " range=" + range);
+                                } catch (Throwable t) {
+                                    SafeHook.log("原生抽屉补全: setProgress 位移失败: " + t);
+                                }
+                            }
+                        });
+            } catch (Throwable t) {
+                SafeHook.log("原生抽屉补全: hook setProgress 失败: " + t);
+            }
+            // 5) setStateWithAnimation 补 builder.add(anim)（原方法里动画建了没挂上）
+            try {
+                Class<?> pendingCls =
+                        XposedHelpers.findClass("com.android.launcher3.anim.PendingAnimation", cl);
+                XposedHelpers.findAndHookMethod(atcCls, "setStateWithAnimation",
+                        XposedHelpers.findClass(CLS_LAUNCHER_STATE, cl),
+                        XposedHelpers.findClass(
+                                "com.android.launcher3.states.StateAnimationConfig", cl),
+                        pendingCls,
+                        new SafeHook() {
+                            @Override
+                            protected void safeBefore(MethodHookParam param) {
+                                try {
+                                    Object self = param.thisObject;
+                                    Object launcher = XposedHelpers.getObjectField(
+                                            self, "mLauncher");
+                                    Object state = param.args[0];
+                                    Object builder = param.args[2];
+                                    float target = ((Float) XposedHelpers.callMethod(
+                                            state, "getVerticalProgress", launcher));
+                                    float cur = XposedHelpers.getFloatField(self, "mProgress");
+                                    SafeHook.log("原生抽屉: setStateWithAnimation cur=" + cur
+                                            + " target=" + target);
+                                    if (Float.compare(cur, target) == 0) {
+                                        return;
+                                    }
+                                    Object anim = XposedHelpers.callMethod(self,
+                                            "createSpringAnimation",
+                                            new float[]{cur, target});
+                                    if (anim != null && builder != null) {
+                                        XposedHelpers.callMethod(builder, "add", anim);
+                                    }
+                                } catch (Throwable t) {
+                                    SafeHook.log("原生抽屉补全: 补进度动画失败: " + t);
+                                }
+                            }
+                        });
+            } catch (Throwable t) {
+                SafeHook.log("原生抽屉补全: hook setStateWithAnimation 失败: " + t);
+            }
+            // 6) setAlphas 补 propertySetter.setViewAlpha(mAppsView, ...)：作业帮把这句删了，
+            //    缺了它则状态切换时抽屉透明度永远不会变（一直 alpha=1 或 0）。
+            try {
+                Class<?> lsCls = XposedHelpers.findClass(CLS_LAUNCHER_STATE, cl);
+                Class<?> configCls = XposedHelpers.findClass(
+                        "com.android.launcher3.states.StateAnimationConfig", cl);
+                Class<?> setterCls = XposedHelpers.findClass(
+                        "com.android.launcher3.anim.PropertySetter", cl);
+                XposedHelpers.findAndHookMethod(atcCls, "setAlphas",
+                        lsCls, configCls, setterCls, new SafeHook() {
+                            @Override
+                            protected void safeAfter(MethodHookParam param) {
+                                Object self = param.thisObject;
+                                Object apps = XposedHelpers.getObjectField(self, "mAppsView");
+                                if (!(apps instanceof View)) {
+                                    return;
+                                }
+                                Object launcher = XposedHelpers.getObjectField(self, "mLauncher");
+                                Object state = param.args[0];
+                                Object config = param.args[1];
+                                Object setter = param.args[2];
+                                int elems = (Integer) XposedHelpers.callMethod(
+                                        state, "getVisibleElements", launcher);
+                                float alpha = (elems & 2) != 0 ? 1.0f : 0.0f;
+                                SafeHook.log("原生抽屉: setAlphas elems=" + elems
+                                        + " alpha=" + alpha + " setter=" + setter);
+                                Object fade = null;
+                                try {
+                                    fade = XposedHelpers.callMethod(config, "getInterpolator",
+                                            10, new android.view.animation.LinearInterpolator());
+                                } catch (Throwable ignored) {
+                                }
+                                if (fade == null) {
+                                    fade = new android.view.animation.LinearInterpolator();
+                                }
+                                try {
+                                    XposedHelpers.callMethod(setter, "setViewAlpha",
+                                            apps, alpha, fade);
+                                } catch (Throwable t) {
+                                    ((View) apps).setAlpha(alpha);
+                                }
+                            }
+                        });
+            } catch (Throwable t) {
+                SafeHook.log("原生抽屉补全: hook setAlphas 失败: " + t);
+            }
+        }
+        // 7) 状态开始/结束后管理作业帮主界面（custom_container）与 ViewPager 页面
+        try {
+            final Class<?> lsCls = XposedHelpers.findClass(CLS_LAUNCHER_STATE, cl);
+            XposedHelpers.findAndHookMethod(launcherCls, "onStateSetStart", lsCls,
+                    new SafeHook() {
+                        @Override
+                        protected void safeAfter(MethodHookParam param) {
+                            if (!(param.thisObject instanceof android.app.Activity)) {
+                                return;
+                            }
+                            Object allApps = XposedHelpers.getStaticObjectField(lsCls, "ALL_APPS");
+                            if (param.args[0] == allApps) {
+                                enterNativeAllApps((android.app.Activity) param.thisObject);
+                            }
+                        }
+                    });
+            XposedHelpers.findAndHookMethod(launcherCls, "onStateSetEnd", lsCls,
+                    new SafeHook() {
+                        @Override
+                        protected void safeAfter(MethodHookParam param) {
+                            if (!(param.thisObject instanceof android.app.Activity)) {
+                                return;
+                            }
+                            Object allApps = XposedHelpers.getStaticObjectField(lsCls, "ALL_APPS");
+                            if (param.args[0] != allApps) {
+                                leaveNativeAllApps((android.app.Activity) param.thisObject);
+                            }
+                        }
+                    });
+        } catch (Throwable t) {
+            SafeHook.log("原生抽屉补全: hook 状态监听失败: " + t);
+        }
+        // 8) 诊断：观察全部应用列表有没有被绑定进 Launcher/AllAppsStore
+        try {
+            Class<?> appInfoArrCls = Class.forName(
+                    "[Lcom.android.launcher3.model.data.AppInfo;", false, cl);
+            XposedHelpers.findAndHookMethod(launcherCls, "bindAllApplications",
+                    appInfoArrCls, int.class, new SafeHook() {
+                        @Override
+                        protected void safeAfter(MethodHookParam param) {
+                            Object arr = param.args[0];
+                            SafeHook.log("原生抽屉诊断: bindAllApplications len="
+                                    + (arr instanceof Object[]
+                                    ? ((Object[]) arr).length : String.valueOf(arr)));
+                        }
+                    });
+        } catch (Throwable t) {
+            SafeHook.log("原生抽屉诊断: hook bindAllApplications 失败: " + t);
+        }
+        SafeHook.log("原生抽屉补全: hook 已挂上");
+        hookNativeDragDiag(cl);
+    }
+
+    /**
+     * 补回作业帮删掉的 {@code AllAppsContainerView.setupHeader()}。
+     *
+     * <p>原生实现在 rebindAdapters 末尾调用，作用是把 FloatingHeaderView 的
+     * mParent / mCurrentRV 初始化好并按 header 高度给每个 AdapterHolder 加
+     * padding。作业帮把 setupHeader 改成空方法后，FloatingHeaderView.onInterceptTouchEvent
+     * 里 calcOffset 会 NPE（mParent 为 null），整个抽屉一碰就崩。
+     */
+    private static void restoreSetupHeader(View apps) {
+        try {
+            int hid = idOf(apps.getContext(), "all_apps_header");
+            View header = hid == 0 ? null : apps.findViewById(hid);
+            if (header == null) {
+                SafeHook.log("原生抽屉补全: setupHeader 跳过，header=null hid=" + hid);
+                return;
+            }
+            Object[] ah = (Object[]) XposedHelpers.getObjectField(apps, "mAH");
+            if (ah == null || ah.length < 2) {
+                SafeHook.log("原生抽屉补全: setupHeader 跳过，mAH=" + (ah == null ? "null" : ah.length));
+                return;
+            }
+            Object rv1 = ah[1] == null ? null : XposedHelpers.getObjectField(ah[1], "recyclerView");
+            boolean tabsHidden = rv1 == null;
+            try {
+                java.lang.reflect.Method m = header.getClass().getMethod(
+                        "setup", ah.getClass(), boolean.class);
+                m.invoke(header, ah, tabsHidden);
+            } catch (Throwable t) {
+                SafeHook.log("原生抽屉补全: header.setup 失败: " + t);
+                return;
+            }
+            int padding = (Integer) XposedHelpers.callMethod(header, "getMaxTranslation");
+            for (Object h : ah) {
+                try {
+                    Object pad = XposedHelpers.getObjectField(h, "padding");
+                    if (pad instanceof android.graphics.Rect) {
+                        ((android.graphics.Rect) pad).top = padding;
+                    }
+                    XposedHelpers.callMethod(h, "applyPadding");
+                } catch (Throwable ignored) {
+                }
+            }
+            try {
+                XposedHelpers.setFloatField(apps, "mHeaderTop", header.getTop());
+            } catch (Throwable ignored) {
+            }
+            SafeHook.log("原生抽屉补全: setupHeader 已补齐 padding=" + padding
+                    + " tabsHidden=" + tabsHidden);
+        } catch (Throwable t) {
+            SafeHook.log("原生抽屉补全: setupHeader 失败: " + t);
+        }
+    }
+
+    /** 诊断：记录拖拽从开始到松手的完整链路。 */
+    private static void hookNativeDragDiag(final ClassLoader cl) {
+        try {
+            Class<?> dc = XposedHelpers.findClass(
+                    "com.android.launcher3.dragndrop.DragController", cl);
+            Class<?> ws = XposedHelpers.findClass("com.android.launcher3.Workspace", cl);
+            Class<?> dt = XposedHelpers.findClass("com.android.launcher3.DropTarget", cl);
+            Class<?> dto = XposedHelpers.findClass(
+                    "com.android.launcher3.DropTarget$DragObject", cl);
+            Class<?> dop = XposedHelpers.findClass(
+                    "com.android.launcher3.dragndrop.DragOptions", cl);
+            XposedHelpers.findAndHookMethod(dc, "onDriverDragEnd", float.class, float.class,
+                    new SafeHook() {
+                        @Override
+                        protected void safeBefore(MethodHookParam param) {
+                            SafeHook.log("拖拽诊断: onDriverDragEnd x=" + param.args[0]
+                                    + " y=" + param.args[1]);
+                        }
+                    });
+            XposedHelpers.findAndHookMethod(dc, "drop", dt, Runnable.class,
+                    new SafeHook() {
+                        @Override
+                        protected void safeBefore(MethodHookParam param) {
+                            Object tgt = param.args[0];
+                            boolean pre = XposedHelpers.getBooleanField(
+                                    param.thisObject, "mIsInPreDrag");
+                            SafeHook.log("拖拽诊断: drop target="
+                                    + (tgt == null ? "null" : tgt.getClass().getName())
+                                    + " preDrag=" + pre);
+                        }
+                    });
+            XposedHelpers.findAndHookMethod(dc, "cancelDrag", new SafeHook() {
+                @Override
+                protected void safeBefore(MethodHookParam param) {
+                    SafeHook.log("拖拽诊断: cancelDrag");
+                }
+            });
+            XposedHelpers.findAndHookMethod(dc, "callOnDragStart", new SafeHook() {
+                @Override
+                protected void safeAfter(MethodHookParam param) {
+                    SafeHook.log("拖拽诊断: 正式开始拖动（preDrag 已放行）");
+                }
+            });
+            XposedHelpers.findAndHookMethod(ws, "acceptDrop", dto, new SafeHook() {
+                @Override
+                protected void safeBefore(MethodHookParam param) {
+                    Object self = param.thisObject;
+                    StringBuilder sb = new StringBuilder("拖拽诊断: acceptDrop 现场 ");
+                    try {
+                        Object dropLayout = XposedHelpers.getObjectField(self, "mDropToLayout");
+                        sb.append("dropLayout=")
+                                .append(dropLayout == null ? "null" : ((View) dropLayout).getId())
+                                .append(' ');
+                    } catch (Throwable t) {
+                        sb.append("dropLayoutErr ");
+                    }
+                    try {
+                        Object tgt = XposedHelpers.getObjectField(self, "mDragTargetLayout");
+                        sb.append("targetLayout=")
+                                .append(tgt == null ? "null" : ((View) tgt).getId())
+                                .append(' ');
+                    } catch (Throwable t) {
+                        sb.append("targetLayoutErr ");
+                    }
+                    try {
+                        sb.append("switching=")
+                                .append(XposedHelpers.getBooleanField(self, "mIsSwitchingState"))
+                                .append(" tp=")
+                                .append(XposedHelpers.getFloatField(self, "mTransitionProgress"))
+                                .append(' ');
+                    } catch (Throwable t) {
+                        sb.append("stateErr ");
+                    }
+                    try {
+                        sb.append("curPage=")
+                                .append(XposedHelpers.callMethod(self, "getCurrentPage"))
+                                .append(" nextPage=")
+                                .append(XposedHelpers.callMethod(self, "getNextPage"))
+                                .append(" pages=")
+                                .append(XposedHelpers.callMethod(self, "getPageCount"))
+                                .append(" pageTrans=")
+                                .append(XposedHelpers.callMethod(self, "isPageInTransition"))
+                                .append(' ');
+                    } catch (Throwable t) {
+                        sb.append("pageErr=").append(t).append(' ');
+                    }
+                    try {
+                        Object launcher = XposedHelpers.getObjectField(self, "mLauncher");
+                        Object sm = XposedHelpers.callMethod(launcher, "getStateManager");
+                        Object st = XposedHelpers.callMethod(sm, "getState");
+                        sb.append("state=")
+                                .append(st == null ? "null" : st.getClass().getName())
+                                .append(' ');
+                    } catch (Throwable t) {
+                        sb.append("stateErr ");
+                    }
+                    try {
+                        int[] tc = (int[]) XposedHelpers.getObjectField(self, "mTargetCell");
+                        sb.append("targetCell=")
+                                .append(tc == null ? "null" : tc[0] + "," + tc[1]);
+                    } catch (Throwable t) {
+                        sb.append("tcErr");
+                    }
+                    SafeHook.log(sb.toString());
+                }
+
+                @Override
+                protected void safeAfter(MethodHookParam param) {
+                    SafeHook.log("拖拽诊断: acceptDrop -> " + param.getResult());
+                }
+            });
+            XposedHelpers.findAndHookMethod(ws, "onDrop", dto, dop, new SafeHook() {
+                @Override
+                protected void safeBefore(MethodHookParam param) {
+                    SafeHook.log("拖拽诊断: onDrop 被调用");
+                }
+            });
+            XposedHelpers.findAndHookMethod(ws, "onNoCellFound", View.class, new SafeHook() {
+                @Override
+                protected void safeBefore(MethodHookParam param) {
+                    SafeHook.log("拖拽诊断: onNoCellFound 被调用");
+                }
+            });
+            Class<?> cellCls = XposedHelpers.findClass(
+                    "com.android.launcher3.CellLayout", cl);
+            XposedHelpers.findAndHookMethod(cellCls, "performReorder",
+                    int.class, int.class, int.class, int.class, int.class, int.class,
+                    View.class, int[].class, int[].class, int.class, new SafeHook() {
+                        @Override
+                        protected void safeAfter(MethodHookParam param) {
+                            try {
+                                int[] r = (int[]) param.getResult();
+                                if (r == null || (r[0] >= 0 && r[1] >= 0)) {
+                                    return;
+                                }
+                                StringBuilder sb = new StringBuilder(
+                                        "拖拽诊断: performReorder 失败 xy=")
+                                        .append(param.args[0]).append(',').append(param.args[1])
+                                        .append(" min=")
+                                        .append(param.args[2]).append('x').append(param.args[3])
+                                        .append(" span=")
+                                        .append(param.args[4]).append('x').append(param.args[5])
+                                        .append(" mode=").append(param.args[9]);
+                                try {
+                                    sb.append(" grid=")
+                                            .append(XposedHelpers.callMethod(
+                                                    param.thisObject, "getCountX"))
+                                            .append('x')
+                                            .append(XposedHelpers.callMethod(
+                                                    param.thisObject, "getCountY"));
+                                } catch (Throwable ignored) {
+                                }
+                                try {
+                                    Object cont = XposedHelpers.getObjectField(
+                                            param.thisObject, "mShortcutsAndWidgets");
+                                    sb.append(" items=")
+                                            .append(((ViewGroup) cont).getChildCount());
+                                } catch (Throwable ignored) {
+                                }
+                                SafeHook.log(sb.toString());
+                            } catch (Throwable t) {
+                                SafeHook.log("拖拽诊断: performReorder 日志失败: " + t);
+                            }
+                        }
+                    });
+            SafeHook.log("拖拽诊断: hook 已挂上");
+        } catch (Throwable t) {
+            SafeHook.log("拖拽诊断: hook 失败: " + t);
+        }
+    }
+
+    private static void applyRawVisibility(View v, int vis) {
+        if (v == null) {
+            return;
+        }
+        try {
+            XposedHelpers.callMethod(v, "setFlags", vis, 0x0000000C);
+        } catch (Throwable t) {
+            try {
+                int flags = XposedHelpers.getIntField(v, "mViewFlags");
+                int nf = (flags & ~0x0000000C) | (vis & 0x0000000C);
+                if (nf != flags) {
+                    XposedHelpers.setIntField(v, "mViewFlags", nf);
+                    v.requestLayout();
+                    v.invalidate();
+                }
+            } catch (Throwable ignored) {
+            }
+        }
+    }
+
+    /** 进入原生 AllApps：把作业帮主界面（custom_container）临时藏起来、切到应用页。 */
+    private static void enterNativeAllApps(android.app.Activity launcher) {
+        try {
+            View root = launcher.getWindow().getDecorView();
+            int customId = idOf(launcher, "custom_container");
+            View custom = customId == 0 ? null : root.findViewById(customId);
+            if (custom != null && custom.getVisibility() == View.VISIBLE) {
+                ZYB_CUSTOM_HIDDEN.put(custom, Boolean.TRUE);
+                custom.setVisibility(View.INVISIBLE);
+            }
+            int appsId = idOf(launcher, "apps_view");
+            if (appsId == 0) {
+                appsId = 0x7f0a00b2;
+            }
+            View apps = root.findViewById(appsId);
+            if (apps != null) {
+                bringAppsToFront(apps);
+                ensureNativeSearchBar(apps);
+                ensureAppPageShown(launcher, apps);
+                showDrawerWallpaper(launcher, apps);
+                try {
+                    int sid = idOf(launcher, "search_container_all_apps");
+                    View sv = sid == 0 ? null : apps.findViewById(sid);
+                    if (sv != null) {
+                        styleAospSearchBox(sv);
+                    }
+                } catch (Throwable ignored) {
+                }
+            }
+            SafeHook.log("原生抽屉: 进入 ALL_APPS，custom_container=" + custom);
+            final android.app.Activity a = launcher;
+            new Handler(Looper.getMainLooper()).postDelayed(new Runnable() {
+                @Override
+                public void run() {
+                    try {
+                        View root = a.getWindow().getDecorView();
+                        int appsId = idOf(a, "apps_view");
+                        if (appsId == 0) {
+                            appsId = 0x7f0a00b2;
+                        }
+                        View apps = root.findViewById(appsId);
+                        String info;
+                        if (apps == null) {
+                            info = "apps=null";
+                        } else {
+                            info = "vis=" + apps.getVisibility()
+                                    + " alpha=" + apps.getAlpha()
+                                    + " ty=" + apps.getTranslationY()
+                                    + " size=" + apps.getWidth() + "x" + apps.getHeight();
+                            try {
+                                Object store = XposedHelpers.callMethod(apps, "getAppsStore");
+                                if (store != null) {
+                                    Object sa = XposedHelpers.callMethod(store, "getApps");
+                                    info += " storeApps="
+                                            + (sa instanceof Object[]
+                                            ? ((Object[]) sa).length : String.valueOf(sa));
+                                }
+                            } catch (Throwable t) {
+                                info += " storeErr=" + t;
+                            }
+                            try {
+                                Object rv = XposedHelpers.callMethod(
+                                        apps, "getActiveRecyclerView");
+                                if (rv != null) {
+                                    Object ad = XposedHelpers.callMethod(rv, "getAdapter");
+                                    info += " rv=" + ((View) rv).getWidth() + "x"
+                                            + ((View) rv).getHeight() + " items="
+                                            + (ad == null ? "null"
+                                            : XposedHelpers.callMethod(ad, "getItemCount"));
+                                } else {
+                                    info += " rv=null";
+                                }
+                            } catch (Throwable t) {
+                                info += " rvErr=" + t;
+                            }
+                        }
+                        SafeHook.log("原生抽屉诊断: " + info);
+                    } catch (Throwable t) {
+                        SafeHook.log("原生抽屉诊断失败: " + t);
+                    }
+                }
+            }, 600L);
+        } catch (Throwable t) {
+            SafeHook.log("原生抽屉: 进入处理失败: " + t);
+        }
+    }
+
+    /** 离开原生 AllApps：恢复作业帮主界面。 */
+    private static void leaveNativeAllApps(android.app.Activity launcher) {
+        try {
+            hideDrawerWallpaper(launcher);
+            // 清掉抽屉里可能输入的搜索词，下次打开还是完整应用列表
+            try {
+                int appsId = idOf(launcher, "apps_view");
+                View apps = appsId == 0 ? null
+                        : launcher.getWindow().getDecorView().findViewById(appsId);
+                int sid = idOf(launcher, "search_container_all_apps");
+                View sv = (apps == null || sid == 0) ? null : apps.findViewById(sid);
+                if (sv != null) {
+                    XposedHelpers.callMethod(sv, "resetSearch");
+                }
+            } catch (Throwable ignored) {
+            }
+            View root = launcher.getWindow().getDecorView();
+            int customId = idOf(launcher, "custom_container");
+            View custom = customId == 0 ? null : root.findViewById(customId);
+            if (custom != null && ZYB_CUSTOM_HIDDEN.remove(custom) != null) {
+                custom.setVisibility(View.VISIBLE);
+                SafeHook.log("原生抽屉: 离开 ALL_APPS，恢复 custom_container");
+            }
+            // 进入前主页停在哪一页（学科页 / 我的应用）就还原回哪一页，别让它落到作业辅导
+            restoreLauncherPager(launcher);
+        } catch (Throwable t) {
+            SafeHook.log("原生抽屉: 离开处理失败: " + t);
+        }
+    }
+
+    private static void bringAppsToFront(View apps) {
+        try {
+            ViewParent p = apps.getParent();
+            if (p instanceof ViewGroup) {
+                ViewGroup g = (ViewGroup) p;
+                if (g.getChildAt(g.getChildCount() - 1) != apps) {
+                    g.bringChildToFront(apps);
+                }
+            }
+        } catch (Throwable ignored) {
+        }
+    }
+
+    /** 把 ViewPager 切到「我的应用」那一页，保证 Workspace 在可见页面内。 */
+    private static void ensureAppPageShown(Object launcher, View apps) {
+        try {
+            Object ws = XposedHelpers.callMethod(launcher, "getWorkspace");
+            if (!(ws instanceof View)) {
+                SafeHook.log("原生抽屉: 切应用页失败: getWorkspace=" + ws);
+                return;
+            }
+            android.view.ViewParent p = ((View) ws).getParent();
+            StringBuilder chain = new StringBuilder();
+            while (p != null) {
+                chain.append(p.getClass().getSimpleName()).append("<-");
+                if (p.getClass().getName().contains("ViewPager")) {
+                    Object adapter = XposedHelpers.callMethod(p, "getAdapter");
+                    int count = -1;
+                    if (adapter != null) {
+                        count = (Integer) XposedHelpers.callMethod(adapter, "getCount");
+                    }
+                    int cur = -1;
+                    try {
+                        cur = (Integer) XposedHelpers.callMethod(p, "getCurrentItem");
+                    } catch (Throwable ignored) {
+                    }
+                    SafeHook.log("原生抽屉: 找到 ViewPager " + p.getClass().getName()
+                            + " count=" + count + " cur=" + cur + " chain=" + chain);
+                    if (count > 0) {
+                        if (sPagerSavedIndex < 0 && cur >= 0) {
+                            sPagerSavedIndex = cur;
+                            SafeHook.log("原生抽屉: 记录进入前页面 " + cur);
+                        }
+                        XposedHelpers.callMethod(p, "setCurrentItem", count - 1, false);
+                        int after = -1;
+                        try {
+                            after = (Integer) XposedHelpers.callMethod(p, "getCurrentItem");
+                        } catch (Throwable ignored) {
+                        }
+                        SafeHook.log("原生抽屉: setCurrentItem -> " + after);
+                    }
+                    return;
+                }
+                p = (p instanceof View) ? ((View) p).getParent() : null;
+            }
+            SafeHook.log("原生抽屉: 没找到 ViewPager, chain=" + chain);
+        } catch (Throwable t) {
+            SafeHook.log("原生抽屉: 切应用页失败: " + t);
+        }
+    }
+
+    /** 修 apps_view 的 LayoutParams（1dp → match_parent）并把层级提到 DragLayer 最上层。 */
+    private static void fixNativeAppsView(android.app.Activity launcher, boolean init) {
+        try {
+            View root = launcher.getWindow().getDecorView();
+            int id = idOf(launcher, "apps_view");
+            if (id == 0) {
+                id = 0x7f0a00b2;
+            }
+            View apps = root.findViewById(id);
+            if (apps == null) {
+                return;
+            }
+            ensureNativeSearchBar(apps);
+            ViewGroup.LayoutParams lp = apps.getLayoutParams();
+            boolean changed = false;
+            if (lp != null) {
+                if (lp.width != ViewGroup.LayoutParams.MATCH_PARENT) {
+                    lp.width = ViewGroup.LayoutParams.MATCH_PARENT;
+                    changed = true;
+                }
+                if (lp.height != ViewGroup.LayoutParams.MATCH_PARENT) {
+                    lp.height = ViewGroup.LayoutParams.MATCH_PARENT;
+                    changed = true;
+                }
+                if (changed) {
+                    apps.setLayoutParams(lp);
+                }
+            }
+            if (init) {
+                // 原生抽屉初始在屏幕下方、全透明（原生靠 TransitionController 的
+                // setProgress 驱动；作业帮那套被删了，这里先把初始态摆对）
+                applyRawVisibility(apps, View.VISIBLE);
+                apps.setAlpha(0f);
+                apps.setTranslationY(
+                        launcher.getResources().getDisplayMetrics().heightPixels);
+                changed = true;
+            }
+            ViewParent p = apps.getParent();
+            if (p instanceof ViewGroup) {
+                ViewGroup g = (ViewGroup) p;
+                if (g.getChildAt(g.getChildCount() - 1) != apps) {
+                    g.bringChildToFront(apps);
+                    changed = true;
+                }
+            }
+            if (changed) {
+                SafeHook.log("原生抽屉补全: apps_view 尺寸/层级/初始态已修正");
+            }
+        } catch (Throwable t) {
+            SafeHook.log("原生抽屉补全: 修 apps_view 失败: " + t);
+        }
+    }
+
+    /**
+     * 确保 StateManager 缓存的 StateHandler 数组里有 AllAppsTransitionController。
+     *
+     * <p>{@code StateManager.getStateHandlers()} 首次调用时会 {@code collectStateHandlers}
+     * 并缓存结果。如果作业帮在 hook 挂上之前就缓存过（或钩子没赶上），这里检查缓存，
+     * 没有就把缓存清空重新收集（重新收集会走我们补的 collectStateHandlers）。
+     */
+    private static void ensureAllAppsHandler(android.app.Activity launcher) {
+        try {
+            Object sm = stateManager(launcher);
+            if (sm == null) {
+                return;
+            }
+            Object ctrl = XposedHelpers.callMethod(launcher, "getAllAppsController");
+            if (ctrl == null) {
+                return;
+            }
+            Object arrObj = XposedHelpers.getObjectField(sm, "mStateHandlers");
+            if (arrObj == null) {
+                // 还没缓存；下次 getStateHandlers 会走 collectStateHandlers（已 hook）
+                return;
+            }
+            if (arrObj instanceof Object[]) {
+                for (Object o : (Object[]) arrObj) {
+                    if (o == ctrl) {
+                        return;
+                    }
+                }
+            }
+            XposedHelpers.setObjectField(sm, "mStateHandlers", null);
+            Object fresh = XposedHelpers.callMethod(sm, "getStateHandlers");
+            boolean ok = false;
+            if (fresh instanceof Object[]) {
+                for (Object o : (Object[]) fresh) {
+                    if (o == ctrl) {
+                        ok = true;
+                        break;
+                    }
+                }
+            }
+            SafeHook.log("原生抽屉补全: 重置 StateManager handlers，controller=" + ok);
+        } catch (Throwable t) {
+            SafeHook.log("原生抽屉补全: ensureAllAppsHandler 失败: " + t);
+        }
+    }
+
+    private static Object stateManager(Object launcher) {
+        try {
+            return XposedHelpers.callMethod(launcher, "getStateManager");
+        } catch (Throwable t) {
+            return null;
+        }
+    }
+
+    private static boolean isNativeAllAppsOpen(android.app.Activity act) {
+        try {
+            Object sm = stateManager(act);
+            if (sm == null) {
+                return false;
+            }
+            Object state = XposedHelpers.callMethod(sm, "getState");
+            Class<?> ls = XposedHelpers.findClassIfExists(CLS_LAUNCHER_STATE,
+                    act.getClassLoader());
+            Object allApps = ls == null ? null
+                    : XposedHelpers.getStaticObjectField(ls, "ALL_APPS");
+            return state != null && state == allApps;
+        } catch (Throwable t) {
+            return false;
+        }
+    }
+
+    private static boolean openNativeAllApps(android.app.Activity act) {
+        try {
+            Object sm = stateManager(act);
+            if (sm == null) {
+                return false;
+            }
+            // 先把 ViewPager 切到「我的应用」页：必须在 NORMAL 状态下切——
+            // MyAppFragment.fragmentShow() 在 SDK==31 时会无条件 goToState(NORMAL)，
+            // 若等进入 ALL_APPS 后再切页，会把刚打开的抽屉当场关掉。
+            try {
+                View root = act.getWindow().getDecorView();
+                int appsId = idOf(act, "apps_view");
+                if (appsId == 0) {
+                    appsId = 0x7f0a00b2;
+                }
+                View apps = root.findViewById(appsId);
+                if (apps != null) {
+                    ensureAppPageShown(act, apps);
+                }
+            } catch (Throwable t) {
+                SafeHook.log("原生抽屉: 预切应用页失败: " + t);
+            }
+            XposedHelpers.callMethod(act, "showAllAppsFromIntent", true);
+            SafeHook.log("原生抽屉: 请求打开 ALL_APPS");
+            return true;
+        } catch (Throwable t) {
+            SafeHook.log("原生抽屉: 打开失败，回退自绘: " + t);
+            return false;
+        }
+    }
+
+    private static void closeNativeAllApps(android.app.Activity act) {
+        try {
+            Object sm = stateManager(act);
+            if (sm == null) {
+                return;
+            }
+            Class<?> ls = XposedHelpers.findClassIfExists(CLS_LAUNCHER_STATE,
+                    act.getClassLoader());
+            Object normal = ls == null ? null
+                    : XposedHelpers.getStaticObjectField(ls, "NORMAL");
+            if (normal != null) {
+                XposedHelpers.callMethod(sm, "goToState", normal, true);
+            }
+        } catch (Throwable t) {
+            SafeHook.log("原生抽屉: 关闭失败: " + t);
+        }
+    }
+    /**
+     * 把菜单里所有行拼成一整块：行与行之间不留缝，只有最上/最下两行外沿是圆角。
+     *
+     * <p>原生是「一行一颗药丸、彼此留间距」，这里要的是 iOS 设置页那种分组列表：
+     * 首行只圆上两角、末行只圆下两角、中间行直角，竖直 margin 全部清零。
+     *
+     * <p>行是分散在 {@code system_shortcut_icons} / {@code system_shortcut_full} /
+     * {@code deep_shortcuts_container} 三个容器里的，所以先按视图树顺序把它们
+     * 收集成一条，再统一定圆角；容器自身的竖直 margin 也要清，否则三组之间还有缝。
+     *
+     * <p>深色模式下顺手把底色和文字反色 —— 弹窗底色是
+     * {@code ArrowPopup.assignMarginsAndBackgrounds} 从图标配色里<b>抽色</b>出来的，
+     * 跟系统主题无关，所以开了深色模式它还是浅色。这里直接按夜间模式覆盖掉。
+     *
+     * <p>高度变了之后原来的位置就不准了（弹窗会离图标远一截），所以最后重排一次。
+     * 但<b>只在行数变化时</b>才重排：深链是异步一条条补进来的，每来一条都重排会把
+     * 正在拖动的行甩掉，表现就是「按住 ≡ 拖不动」。
+     */
+    private static void stylePopupRows(Object popup, View popupView) {
+        try {
+            java.util.ArrayList<View> rows = new java.util.ArrayList<>();
+            // 每次排版都先确认「自由窗口」那一行的整条父链是可见的：
+            // 桌面的 LiveUpdateHandler 会在快捷方式变化时重新算一遍容器可见性，
+            // 把只有我们自己那一行的容器再藏一次。
+            View ff = popupView.findViewWithTag(TAG_FREEFORM);
+            if (ff != null) {
+                showUpTo(ff, popupView);
+            }
+            collectRows(popupView, rows);
+            if (rows.isEmpty()) {
+                return;
+            }
+            boolean night = isNightMode(popupView.getContext());
+            float r = POPUP_CORNER_DP * popupView.getResources().getDisplayMetrics().density;
+            float[] onlyTop = {r, r, r, r, 0f, 0f, 0f, 0f};
+            float[] onlyBottom = {0f, 0f, 0f, 0f, r, r, r, r};
+            float[] none = {0f, 0f, 0f, 0f, 0f, 0f, 0f, 0f};
+            float[] all = {r, r, r, r, r, r, r, r};
+
+            for (int i = 0; i < rows.size(); i++) {
+                View row = rows.get(i);
+                zeroVerticalMargin(row);
+                float[] radii;
+                if (rows.size() == 1) {
+                    radii = all;
+                } else if (i == 0) {
+                    radii = onlyTop;
+                } else if (i == rows.size() - 1) {
+                    radii = onlyBottom;
+                } else {
+                    radii = none;
+                }
+                applyRowCorner(row, radii);
+                if (night) {
+                    applyNightRow(row);
+                    if (TAG_FREEFORM.equals(row.getTag())) {
+                        // 这一行的图标是我们自己画的，注入时取的是当时的文字色
+                        // （深色模式下还没刷，是黑的），这里按夜间色重画一遍。
+                        try {
+                            Object iv = XposedHelpers.getObjectField(row, "mIconView");
+                            if (iv instanceof View) {
+                                ((View) iv).setBackground(new FreeformGlyph(NIGHT_TEXT_COLOR));
+                            }
+                        } catch (Throwable ignored) {
+                            // 拿不到就维持原样
+                        }
+                    } else if (DEEP_SHORTCUT_VIEW.equals(row.getClass().getName())) {
+                        // 文字刚刷白，单色矢量图标要跟着重染一次。
+                        // applyShortcutIcon 只对 VectorDrawable 动手，深链那几个
+                        // 彩色图标（WLAN / 流量 / 电池）不受影响。
+                        applyShortcutIcon(row);
+                    }
+                }
+            }
+
+            // 三个行容器自己也可能带竖直 margin
+            if (popupView instanceof ViewGroup) {
+                ViewGroup root = (ViewGroup) popupView;
+                for (int i = 0; i < root.getChildCount(); i++) {
+                    zeroVerticalMargin(root.getChildAt(i));
+                }
+            }
+
+            // 只有行数变了才重算位置；行数没变说明只是样式刷新，别打断拖动。
+            //
+            // 这里刻意<b>不</b>调 orientAboutObject()：它内部会 reverseOrder()，
+            // 而原生已经在插行之前调过一次，再调一次会把行的上下顺序翻回去。
+            // 菜单之所以会顶出屏幕，是因为原生那次 orient 时还没有「自由窗口」
+            // 这一行，按旧高度算出来的位置偏了——所以只需要事后平移拉回屏幕内。
+            installPopupClamp(popupView);
+            int before = rowCountOf(popupView);
+            if (before != rows.size()) {
+                sRowCount.put(popupView, rows.size());
+            }
+        } catch (Throwable t) {
+            SafeHook.log("菜单拼接失败: " + t);
+        }
+    }
+
+    private static final java.util.WeakHashMap<View, Boolean> sClampInstalled =
+            new java.util.WeakHashMap<>();
+
+    /**
+     * 给菜单装一个「不许出屏」的兜底。
+     *
+     * <p>为什么不能只 post 一次：菜单插进「自由窗口」那行之后还要再走一轮
+     * measure/layout，高度是后变的。post 出去的 Runnable 往往在 layout
+     * 之前就跑了，那时 {@code getHeight()} 还是 0，算出来的偏移量是错的。
+     * 挂 layout 监听才能保证每次尺寸变化后都按真实高度校正一遍。
+     *
+     * <p>只调 {@code setTranslationY}，不碰布局也不碰顺序；位移量按当前
+     * 实际位置算，收敛到屏幕内之后自然就不再动作。
+     */
+    private static void installPopupClamp(final View popupView) {
+        if (popupView == null || sClampInstalled.containsKey(popupView)) {
+            return;
+        }
+        sClampInstalled.put(popupView, Boolean.TRUE);
+        popupView.addOnLayoutChangeListener(new View.OnLayoutChangeListener() {
+            @Override
+            public void onLayoutChange(View v, int left, int top, int right, int bottom,
+                                       int oldLeft, int oldTop, int oldRight, int oldBottom) {
+                placePopupOnScreen(v, v);
+            }
+        });
+        popupView.post(new Runnable() {
+            @Override
+            public void run() {
+                placePopupOnScreen(popupView, popupView);
+            }
+        });
+    }
+
+    /**
+     * 把菜单摆到屏幕内。
+     *
+     * <p><b>为什么不用 getLocationInWindow 判断。</b>实测这个值在
+     * {@code ArrowPopup} 上完全不可信——原生把菜单顶出屏幕时它照样报 209，
+     * 而实际渲染在 -64。所以这里不读菜单自己的位置，改成从<b>图标</b>
+     * （普通 View，坐标可靠）出发重新算一个目标位置，再用 {@code setY()}
+     * 直接写绝对坐标。{@code setY} 只改 translationY，不动布局也不动顺序。
+     *
+     * <p>规则和 AOSP 一致：上方放得下就放上方，放不下就翻到图标下面——
+     * 也就是用户说的「上面显示不全就朝下面显示」。
+     */
+    private static void placePopupOnScreen(Object popup, View v) {
+        try {
+            ViewParent par = v.getParent();
+            if (!(par instanceof View)) {
+                return;
+            }
+            int layerH = ((View) par).getHeight();
+            int h = v.getHeight();
+            if (layerH <= 0 || h <= 0) {
+                return;
+            }
+            Object iconObj;
+            try {
+                iconObj = XposedHelpers.getObjectField(popup, "mOriginalIcon");
+            } catch (Throwable t) {
+                return;
+            }
+            if (!(iconObj instanceof View)) {
+                return;
+            }
+            View icon = (View) iconObj;
+            int[] il = new int[2];
+            icon.getLocationInWindow(il);
+            int iconTop = il[1];
+            int iconBottom = iconTop + icon.getHeight();
+            if (iconTop <= 0 && iconBottom <= 0) {
+                return;   // 图标还没布局好
+            }
+            float d = v.getResources().getDisplayMetrics().density;
+            int margin = (int) (10 * d);
+
+            int targetTop;
+            if (iconTop - h >= margin) {
+                targetTop = iconTop - h;                       // 上方放得下
+            } else if (iconBottom + h <= layerH - margin) {
+                targetTop = iconBottom;                        // 翻到图标下面
+            } else {
+                targetTop = Math.max(margin, layerH - margin - h);
+            }
+            v.setY(targetTop);
+            SafeHook.log("菜单定位 -> " + targetTop + " (iconTop=" + iconTop
+                    + " iconBottom=" + iconBottom + " h=" + h + " layerH=" + layerH + ")");
+        } catch (Throwable t) {
+            SafeHook.log("菜单定位失败 " + t);
+        }
+    }
+
+    /** 上次排版时的行数，用来判断要不要重排位置。 */
+    private static final java.util.WeakHashMap<View, Integer> sRowCount =
+            new java.util.WeakHashMap<>();
+
+    private static int rowCountOf(View popupView) {
+        Integer n = sRowCount.get(popupView);
+        return n == null ? -1 : n;
+    }
+
+    /** 是否夜间模式。 */
+    private static boolean isNightMode(Context ctx) {
+        try {
+            // 必须读<b>系统级</b>配置。作业帮桌面的 Activity 自己带了一份
+            // Configuration，浅色系统下它也常年报 NIGHT_YES，照它判断会把
+            // 浅色桌面上的菜单刷成深灰，跟周围完全脱节。
+            int mode = android.content.res.Resources.getSystem().getConfiguration().uiMode
+                    & Configuration.UI_MODE_NIGHT_MASK;
+            return mode == Configuration.UI_MODE_NIGHT_YES;
+        } catch (Throwable t) {
+            return false;
+        }
+    }
+
+    /** 夜间模式：底色换成深色面板，文字和图标换成浅色。 */
+    private static void applyNightRow(View row) {
+        try {
+            Drawable bg = row.getBackground();
+            if (bg instanceof android.graphics.drawable.GradientDrawable) {
+                bg.mutate();
+                ((android.graphics.drawable.GradientDrawable) bg).setColor(NIGHT_ROW_COLOR);
+            }
+            // 文字和图标都在行的子树里（行本身是 DeepShortcutView，文字是里面的
+            // BubbleTextView），所以必须递归下去改，只看 row 自己是改不到的。
+            nightTint(row, true);
+        } catch (Throwable ignored) {
+            // 单行失败不影响其它行
+        }
+    }
+
+    /**
+     * 把一行的文字刷成夜间色。
+     *
+     * <p>{@code rowRoot} 为 true 时跳过行自身的背景 —— 那是刚刷好的深色面板，
+     * 不能当图标再染一遍。
+     *
+     * <p>图标分两种，要区别对待：
+     * <ul>
+     *   <li>{@code ImageView} 的 image ——「应用信息」那个 ⓘ 就是它，原生是纯黑描边，
+     *       深色底上完全看不见，必须染白；</li>
+     *   <li>图标 {@code View} 的 background —— 深链那几个（WLAN / 流量 / 电池 …）
+     *       自带彩色底和淡色图案，染色会糊成一个白圆，不能碰。</li>
+     * </ul>
+     */
+    private static void nightTint(View v, boolean rowRoot) {
+        if (v == null) {
+            return;
+        }
+        if (v instanceof android.widget.TextView) {
+            ((android.widget.TextView) v).setTextColor(NIGHT_TEXT_COLOR);
+        }
+        if (v instanceof android.widget.ImageView) {
+            Drawable img = ((android.widget.ImageView) v).getDrawable();
+            if (img != null) {
+                img.mutate();
+                img.setTint(NIGHT_TEXT_COLOR);
+            }
+        }
+        if (!rowRoot) {
+            Drawable bg = v.getBackground();
+            // 只染单色矢量图。「微件」那个四宫格走的是这条路（它不是 deep
+            // shortcut，没有 mDetail，applyShortcutIcon 够不着）；深链那几个
+            // 彩色图标不是 VectorDrawable，不会被误伤。
+            if (bg instanceof android.graphics.drawable.VectorDrawable) {
+                bg.mutate();
+                bg.setTint(NIGHT_TEXT_COLOR);
+            }
+        }
+        if (v instanceof ViewGroup) {
+            ViewGroup g = (ViewGroup) v;
+            for (int i = 0; i < g.getChildCount(); i++) {
+                nightTint(g.getChildAt(i), false);
+            }
+        }
+    }
+
+    /** 从任意一行往上找到所属弹窗，整块重排一次。 */
+    private static void restyleOwningPopup(View v) {
+        View p = v;
+        while (p != null) {
+            if ("com.android.launcher3.popup.PopupContainerWithArrow"
+                    .equals(p.getClass().getName())) {
+                stylePopupRows(p, p);
+                return;
+            }
+            ViewParent parent = p.getParent();
+            p = parent instanceof View ? (View) parent : null;
+        }
+    }
+
+    /** 按视图树顺序收集所有「行」（背景是 GradientDrawable 的视图就是一行）。 */
+    private static void collectRows(View v, java.util.List<View> out) {
+        if (v == null) {
+            return;
+        }
+        if (v.getVisibility() == View.VISIBLE
+                && v.getBackground() instanceof android.graphics.drawable.GradientDrawable) {
+            out.add(v);
+        }
+        if (v instanceof ViewGroup) {
+            ViewGroup g = (ViewGroup) v;
+            for (int i = 0; i < g.getChildCount(); i++) {
+                collectRows(g.getChildAt(i), out);
+            }
+        }
+    }
+
+    private static void zeroVerticalMargin(View v) {
+        if (v == null) {
+            return;
+        }
+        try {
+            ViewGroup.LayoutParams lp = v.getLayoutParams();
+            if (!(lp instanceof ViewGroup.MarginLayoutParams)) {
+                return;
+            }
+            ViewGroup.MarginLayoutParams m = (ViewGroup.MarginLayoutParams) lp;
+            if (m.topMargin == 0 && m.bottomMargin == 0) {
+                return;
+            }
+            m.topMargin = 0;
+            m.bottomMargin = 0;
+            v.setLayoutParams(m);
+        } catch (Throwable ignored) {
+            // 布局参数类型不对就跳过这一行
+        }
+    }
+
+    /**
+     * 延后一拍再处理弹窗。
+     *
+     * <p><b>为什么不能同步做。</b>真机 dump 出来的树是这样的：
+     * <pre>
+     * LinearLayout id=deep_shortcuts_container
+     *   DeepShortcutView                 （没有 tag）
+     *     DeepShortcutTextView id=bubble_text text=     ← 空的
+     *     android.view.View id=icon
+     * </pre>
+     * {@code showForIcon()} 返回时行已经 inflate 出来了，但
+     * {@code applyShortcutInfo()} 还没把 {@code mDetail} 和文字填进去，
+     * 所以此刻读 {@code mDetail} 必然是 null —— 这也是之前图标修正一条日志都没打的原因。
+     * post 到下一帧，等填充完成再处理。
+     */
+    private static void schedulePopupPolish(final View root) {
+        if (root == null) {
+            return;
+        }
+        try {
+            root.postDelayed(new Runnable() {
+                @Override
+                public void run() {
+                    try {
+                        localizePopup(root);
+                        // 药丸改小圆角、行间不留缝。原生是在 show() 里才设背景，这里晚一拍再改。
+                        // 深链行是异步补进来的，applyShortcutInfo 那边会再触发一次。
+                        stylePopupRows(root, root);
+                    } catch (Throwable t) {
+                        SafeHook.log("弹窗后处理失败: " + t);
+                    }
+                }
+            }, 80);
+        } catch (Throwable t) {
+            SafeHook.log("弹窗后处理排队失败: " + t);
+        }
+    }
+
+    /** 递归把菜单里的英文标签换成中文（文字 + 无障碍描述都换）。 */
+    private static void localizePopup(View root) {
+        if (root == null) {
+            return;
+        }
+        if (DEEP_SHORTCUT_VIEW.equals(root.getClass().getName())) {
+            applyShortcutIcon(root);
+        }
+        if (root instanceof android.widget.TextView) {
+            CharSequence t = ((android.widget.TextView) root).getText();
+            String cn = t == null ? null : POPUP_LABELS.get(t.toString());
+            if (cn != null) {
+                ((android.widget.TextView) root).setText(cn);
+            }
+        }
+        CharSequence cd = root.getContentDescription();
+        if (cd != null) {
+            String cn = POPUP_LABELS.get(cd.toString());
+            if (cn != null) {
+                root.setContentDescription(cn);
+            }
+        }
+        if (root instanceof android.view.ViewGroup) {
+            android.view.ViewGroup g = (android.view.ViewGroup) root;
+            for (int i = 0; i < g.getChildCount(); i++) {
+                localizePopup(g.getChildAt(i));
+            }
+        }
+    }
+
+    /**
+     * 恢复桌面空白处长按菜单（壁纸 / 小部件 / 主屏幕设置）。
+     *
+     * <p>AOSP 的入口是 {@code WorkspaceTouchListener.onLongPress(MotionEvent)}，
+     * 它用 {@code GestureDetector} 收长按，命中后：
+     * <pre>
+     * if (mLongPressState == STATE_REQUESTED) {
+     *     if (canHandleLongPress()) {
+     *         mLongPressState = STATE_PENDING_PARENT_INFORM;
+     *         requestDisallowInterceptTouchEvent(true);
+     *         performHapticFeedback(...);
+     *     }
+     *     StatsLogManager.log(LAUNCHER_WORKSPACE_LONGPRESS);
+     *     OptionsPopupView.showDefaultOptions(mLauncher,
+     *             mTouchDownPoint.x, mTouchDownPoint.y);   // ← 就这一句被删了
+     * }
+     * </pre>
+     *
+     * <p>对照 AOSP 原生 {@code Quickstep_12.apk}（versionCode 31）逐条指令比对确认：
+     * 这版 ROM 把最后那句整段删掉，只留下震动和埋点 —— 所以长按空白处有震动、
+     * 但菜单永远不弹。{@code canHandleLongPress()}（要求没有打开的浮层、
+     * 且处于 {@code LauncherState.NORMAL}）和 {@code OptionsPopupView} 本身都完好，
+     * {@code R.string.wallpaper_button_text} / {@code widget_button_text} /
+     * {@code settings_button_text} 以及对应 drawable 也都在资源表里，
+     * 所以只要把这一句补回去即可。
+     *
+     * <p>坐标用 {@code mTouchDownPoint}（相对 Workspace），和原生完全一致；
+     * 传负数时 {@code showDefaultOptions} 会自己退回用 DragLayer 中心。
+     */
+    private static void hookWorkspaceBlankLongPress(ClassLoader cl) {
+        final String clsTouch = "com.android.launcher3.touch.WorkspaceTouchListener";
+        final Class<?> optionsCls;
+        try {
+            XposedHelpers.findClass(clsTouch, cl);
+            optionsCls = XposedHelpers.findClass(
+                    "com.android.launcher3.views.OptionsPopupView", cl);
+        } catch (Throwable t) {
+            XposedBridge.log("SettingsEnhance: 无 WorkspaceTouchListener/OptionsPopupView，"
+                    + "跳过空白长按菜单");
+            return;
+        }
+        try {
+            XposedHelpers.findAndHookMethod(clsTouch, cl, "onLongPress",
+                    android.view.MotionEvent.class, new SafeHook() {
+                        @Override
+                        protected void safeAfter(MethodHookParam param) {
+                            try {
+                                // STATE_PENDING_PARENT_INFORM：canHandleLongPress 已通过
+                                if (XposedHelpers.getIntField(
+                                        param.thisObject, "mLongPressState") != 2) {
+                                    return;
+                                }
+                                Object launcher = XposedHelpers.getObjectField(
+                                        param.thisObject, "mLauncher");
+                                if (launcher == null) {
+                                    return;
+                                }
+                                // 宿主自己已经弹过就不再补第二次。AOSP 原生桌面走的是
+                                // 正常路径，onLongPress 末尾本来就有 showDefaultOptions，
+                                // 这里再补一次会叠出两个菜单。
+                                if (XposedHelpers.callStaticMethod(
+                                        optionsCls, "getOptionsPopup", launcher) != null) {
+                                    return;
+                                }
+                                Object pt = XposedHelpers.getObjectField(
+                                        param.thisObject, "mTouchDownPoint");
+                                float x = -1f;
+                                float y = -1f;
+                                if (pt != null) {
+                                    x = XposedHelpers.getFloatField(pt, "x");
+                                    y = XposedHelpers.getFloatField(pt, "y");
+                                }
+                                // 按在微件 / 图标上时不能弹「主屏幕设置」这一套：
+                                // 作业帮这版的 WorkspaceTouchListener 没有排除
+                                // 「按在子 View 上」，长按微件会一路冒泡到这里，
+                                // 被我们补出来的菜单顶掉——微件既拖不起来，也就
+                                // 拖不到顶部「移除」，表现就是「微件无法移除」。
+                                // 这种情况直接放行，让事件回到原生的拖拽流程。
+                                XposedHelpers.callStaticMethod(optionsCls,
+                                        "showDefaultOptions", launcher, x, y);
+                                Object popup = XposedHelpers.callStaticMethod(
+                                        optionsCls, "getOptionsPopup", launcher);
+                                if (popup instanceof View) {
+                                    localizePopup((View) popup);
+                                    schedulePopupPolish((View) popup);
+                                }
+                                XposedBridge.log("SettingsEnhance: 空白长按菜单已弹出");
+                            } catch (Throwable t) {
+                                XposedBridge.log("SettingsEnhance: 空白长按弹菜单失败: " + t);
+                            }
+                        }
+                    });
+            XposedBridge.log("SettingsEnhance: workspace blank long press hooked");
+        } catch (Throwable t) {
+            XposedBridge.log("SettingsEnhance: workspace blank long press hook failed: " + t);
+        }
+    }
+
+    /**
+     * 按下点下面是不是一个桌面图标 / 微件 / 文件夹。
+     *
+     * <p>只认这三种类；CellLayout 的空白格子会继续往下递归，最后返回 false。
+     * 长按时只调一次，{@code getLocationOnScreen} 的开销可以忽略。
+     */
+    private static boolean isItemUnderPoint(ViewGroup workspace, float x, float y) {
+        if (workspace == null || x < 0 || y < 0) {
+            return false;
+        }
+        try {
+            int[] base = new int[2];
+            workspace.getLocationOnScreen(base);
+            return hitItem(workspace, x + base[0], y + base[1], 0);
+        } catch (Throwable t) {
+            return false;
+        }
+    }
+
+    private static boolean hitItem(ViewGroup parent, float sx, float sy, int depth) {
+        if (depth > 14) {
+            return false;
+        }
+        int[] loc = new int[2];
+        for (int i = parent.getChildCount() - 1; i >= 0; i--) {
+            View c = parent.getChildAt(i);
+            if (c.getVisibility() != View.VISIBLE) {
+                continue;
+            }
+            c.getLocationOnScreen(loc);
+            if (sx < loc[0] || sx >= loc[0] + c.getWidth()
+                    || sy < loc[1] || sy >= loc[1] + c.getHeight()) {
+                continue;
+            }
+            String cn = c.getClass().getName();
+            // 只认微件。普通图标 / 文件夹的长按由 ItemLongClickListener 消费，
+            // 根本走不到 WorkspaceTouchListener，把它们也算进来只会误判
+            // 成「按在图标上」而让空白长按菜单弹不出来。
+            if (cn.contains("AppWidgetHostView")) {
+                return true;
+            }
+            if (c instanceof ViewGroup && hitItem((ViewGroup) c, sx, sy, depth + 1)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /**
+     * 按 AOSP 原版逻辑恢复「图标长按弹菜单」。
+     *
+     * <p>先说清楚 AOSP 是怎么做的——菜单<b>不在</b>
+     * {@code ItemLongClickListener.onWorkspaceItemLongClick} 里弹。那个方法
+     * 只有一句实质代码：{@code beginDrag(v, launcher, info, options)}。
+     * 真正的菜单位于 {@code Workspace.beginDragShared(...)} 里，而且是在
+     * {@code mDragController.startDrag()} <b>之前</b>：
+     *
+     * <pre>
+     * if (child instanceof BubbleTextView &amp;&amp; !options.isAccessibleDrag) {
+     *     PopupContainerWithArrow popup =
+     *             PopupContainerWithArrow.showForIcon((BubbleTextView) child);
+     *     if (popup != null) {
+     *         options.preDragCondition = popup.createPreDragCondition();
+     *     }
+     * }
+     * </pre>
+     *
+     * <p>{@code preDragCondition} 是整套交互的关键：手指按住不动时拖拽被挂起、
+     * 菜单留在原地；位移一旦超过阈值，{@code PreDragCondition} 才放行，
+     * 拖拽正式开始、菜单同时关掉。也就是说「长按出菜单」和「按住拖动图标」
+     * 本来就是同一套流程的两端，不是两个互斥的功能——这也解释了之前
+     * 「吞掉原生就不会拖、保留原生就不弹菜单」的死结。
+     *
+     * <p>作业帮把这十几行删了（反编译 classes4.dex 可见
+     * {@code Workspace.beginDragShared} 里已无 {@code showForIcon} 调用，
+     * 全 dex 只剩无障碍路径的两处），于是长按既不出菜单、又直接进入拖拽。
+     *
+     * <p>所以这里只在 {@code beginDragShared} 之前把这段原样补回去，
+     * 一行都不碰 {@code ItemLongClickListener}——原生拖拽、拖动把手、
+     * 抬手落位全部保持原样。
+     */
+    private static void hookBeginDragShared(ClassLoader cl) {
+        try {
+            Class<?> ws = XposedHelpers.findClass("com.android.launcher3.Workspace", cl);
+            XposedHelpers.findAndHookMethod(ws, "beginDragShared",
+                    View.class,
+                    XposedHelpers.findClass(
+                            "com.android.launcher3.dragndrop.DraggableView", cl),
+                    XposedHelpers.findClass("com.android.launcher3.DragSource", cl),
+                    XposedHelpers.findClass(
+                            "com.android.launcher3.model.data.ItemInfo", cl),
+                    XposedHelpers.findClass(
+                            "com.android.launcher3.graphics.DragPreviewProvider", cl),
+                    XposedHelpers.findClass(
+                            "com.android.launcher3.dragndrop.DragOptions", cl),
+                    new SafeHook() {
+                        @Override
+                        protected void safeBefore(MethodHookParam param) {
+                            // args: 0=child 1=draggable 2=source 3=info
+                            //       4=previewProvider 5=options
+                            attachPopupBeforeDrag(param.args[0], param.args[5]);
+                        }
+                    });
+            SafeHook.log("图标长按菜单已按 AOSP 逻辑恢复");
+        } catch (Throwable t) {
+            SafeHook.log("恢复图标长按菜单失败: " + t);
+        }
+    }
+
+    /** 见 {@link #hookBeginDragShared}：把 AOSP 被删掉的那十几行补回来。 */
+    private static void attachPopupBeforeDrag(Object child, Object options) {
+        if (!(child instanceof View) || options == null) {
+            return;
+        }
+        try {
+            ClassLoader cl = child.getClass().getClassLoader();
+            Class<?> btv = XposedHelpers.findClass(
+                    "com.android.launcher3.BubbleTextView", cl);
+            // 文件夹、小部件、深链气泡都不是 BubbleTextView，AOSP 也不给它们弹
+            if (!btv.isInstance(child)) {
+                return;
+            }
+            if (XposedHelpers.getBooleanField(options, "isAccessibleDrag")) {
+                return;
+            }
+            if (XposedHelpers.getObjectField(options, "preDragCondition") != null) {
+                return;   // 已经装过了，别叠第二个菜单
+            }
+            Class<?> pca = XposedHelpers.findClass(
+                    "com.android.launcher3.popup.PopupContainerWithArrow", cl);
+            // showForIcon 的形参是 BubbleTextView，不是 View。
+            // 用 callStaticMethod 传实参会让框架按运行时类型
+            // （DoubleShadowBubbleTextView）去找方法，必然抛 NoSuchMethodError，
+            // 所以这里必须按声明类型精确取。
+            java.lang.reflect.Method show = pca.getDeclaredMethod("showForIcon", btv);
+            show.setAccessible(true);
+            Object popup = show.invoke(null, child);
+            if (popup == null) {
+                return;
+            }
+            Object cond = XposedHelpers.callMethod(popup, "createPreDragCondition");
+            if (cond != null) {
+                XposedHelpers.setObjectField(options, "preDragCondition", cond);
+            }
+            if (popup instanceof View) {
+                localizePopup((View) popup);
+                schedulePopupPolish((View) popup);
+            }
+            SafeHook.log("图标长按菜单已弹出 preDrag=" + (cond != null));
+        } catch (Throwable t) {
+            SafeHook.log("图标长按弹菜单失败: " + t);
+        }
+    }
+
     // ========================== 多任务：动作栏 ==========================
 
     /**
@@ -4402,7 +8369,7 @@ public final class LauncherHook {
         Object task = pickCenterTask(rv);
         if (task == null) {
             XposedBridge.log("SettingsEnhance: split no task, count="
-                    + XposedHelpers.callMethod(rv, "getTaskViewCount"));
+                    + taskViewCount(rv));
             return;
         }
         int side = splitSide(ctx);
@@ -4445,7 +8412,7 @@ public final class LauncherHook {
                 return null;
             }
             View rv = (View) recents;
-            int count = (Integer) XposedHelpers.callMethod(recents, "getTaskViewCount");
+            int count = taskViewCount(recents);
             if (count <= 0) {
                 return null;
             }
@@ -4463,7 +8430,7 @@ public final class LauncherHook {
             Object best = null;
             int bestDist = Integer.MAX_VALUE;
             for (int i = 0; i < count; i++) {
-                Object tv = XposedHelpers.callMethod(recents, "getTaskViewAt", i);
+                Object tv = taskViewAt(recents, i);
                 if (!(tv instanceof View)) {
                     continue;
                 }
@@ -4600,9 +8567,9 @@ public final class LauncherHook {
      */
     private static int otherTaskId(Object recents, int excludeId) {
         try {
-            int count = (Integer) XposedHelpers.callMethod(recents, "getTaskViewCount");
+            int count = taskViewCount(recents);
             for (int i = count - 1; i >= 0; i--) {
-                Object tv = XposedHelpers.callMethod(recents, "getTaskViewAt", i);
+                Object tv = taskViewAt(recents, i);
                 int id = taskIdOf(tv);
                 if (id != -1 && id != excludeId) {
                     return id;
@@ -4713,7 +8680,7 @@ public final class LauncherHook {
             if (actions == null) {
                 return;
             }
-            int id = actions.getResources().getIdentifier(idName, "id", PKG);
+            int id = actions.getResources().getIdentifier(idName, "id", sResPkg);
             if (id == 0) {
                 return;
             }
@@ -4760,7 +8727,7 @@ public final class LauncherHook {
     }
 
     private static void hideById(View root, String idName) {
-        int id = root.getResources().getIdentifier(idName, "id", PKG);
+        int id = root.getResources().getIdentifier(idName, "id", sResPkg);
         if (id == 0) {
             return;
         }
@@ -4773,7 +8740,7 @@ public final class LauncherHook {
     /** 原生那行有 inset 处理出来的底部间距，照抄一份，别让按钮贴到导航栏上。 */
     private static int copyBottomMargin(View actions) {
         try {
-            int id = actions.getResources().getIdentifier("action_buttons", "id", PKG);
+            int id = actions.getResources().getIdentifier("action_buttons", "id", sResPkg);
             if (id != 0) {
                 View src = actions.findViewById(id);
                 if (src != null && src.getLayoutParams() instanceof FrameLayout.LayoutParams) {
@@ -4801,7 +8768,7 @@ public final class LauncherHook {
         b.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f);
         int color = lightOnDark(ctx, 0xFFF2F2F2);
         b.setTextColor(color);
-        int icon = ctx.getResources().getIdentifier(iconName, "drawable", PKG);
+        int icon = ctx.getResources().getIdentifier(iconName, "drawable", sResPkg);
         if (icon != 0) {
             try {
                 Drawable d = ctx.getDrawable(icon);
@@ -5229,7 +9196,7 @@ public final class LauncherHook {
         View root = activity.getWindow().getDecorView();
         int hidden = 0;
         for (String name : OVERLAY_IDS) {
-            int id = activity.getResources().getIdentifier(name, "id", PKG);
+            int id = activity.getResources().getIdentifier(name, "id", sResPkg);
             if (id == 0) {
                 continue;
             }
@@ -5358,5 +9325,663 @@ public final class LauncherHook {
         Config.refresh(ctx);
         return Config.splitSide == Config.SPLIT_LEFT
                 ? Config.SPLIT_LEFT : Config.SPLIT_RIGHT;
+    }
+
+    // ==================== 原生桌面（AOSP Android 12 Launcher3）AllApps 增强 ====================
+
+    private static final String CLS_AOSP_GRID_ADAPTER =
+            "com.android.launcher3.allapps.AllAppsGridAdapter";
+    private static final String CLS_AOSP_ALL_APPS_RV =
+            "com.android.launcher3.allapps.AllAppsRecyclerView";
+    private static final String CLS_AOSP_BASE_RV =
+            "com.android.launcher3.BaseRecyclerView";
+    private static final String CLS_AOSP_SEARCH_BAR =
+            "com.android.launcher3.allapps.search.AllAppsSearchBarController";
+    private static final String CLS_AOSP_SEARCH_ALGO =
+            "com.android.launcher3.allapps.search.DefaultAppSearchAlgorithm";
+    private static final String CLS_AOSP_SEARCH_VIEW =
+            "com.android.launcher3.allapps.search.AppsSearchContainerLayout";
+    private static final String CLS_AOSP_ALPHA_LIST =
+            "com.android.launcher3.allapps.AlphabeticalAppsList";
+    private static final String SETTING_ALLAPPS_COLUMNS = "se_allapps_columns";
+    /** 抽屉默认列数（固定 5 列）；系统设置 se_allapps_columns 显式设 3~8 时才覆盖。 */
+    private static final int ALLAPPS_COLUMNS = 5;
+    private static int sFscDrawLogCount = 0;
+    private static int sFscUpdateLogCount = 0;
+    /** 透明模式下的搜索框胶囊背景（同一个实例复用，避免每帧重新分配）。 */
+    private static android.graphics.drawable.Drawable sAospSearchPill;
+    private static volatile boolean sScrimCached = true;
+    private static volatile long sScrimStamp = 0L;
+
+    /**
+     * 原生桌面（AOSP Android 12 Launcher3）的应用抽屉增强。
+     *
+     * <p>设备用 Magical Overlayfs 把桌面换成了 AOSP 原生 {@code com.android.launcher3}，
+     * 所以 {@link #isZybLauncher} 的「补作业帮拆掉的代码」分支不会走。这里只针对原生
+     * Launcher3 把抽屉整理成需要的样子：
+     * <ol>
+     *   <li><b>列数 5 列</b>：{@code AllAppsGridAdapter.setAppsPerRow} 改成 5，
+     *       {@code AllAppsRecyclerView} / {@code AlphabeticalAppsList} 的
+     *       {@code mNumAppsPerRow}（final）也同步成 5，保证网格、行高、滚动条
+     *       三处计算口径一致（系统设置 {@code se_allapps_columns} 设 3~8 可覆盖）；</li>
+     *   <li><b>右侧滑块</b>：原生 {@code RecyclerViewFastScroller} 的
+     *       {@code mThumbOffsetY} 要等真正滚动过才有值，刚打开抽屉时右侧空无一物。
+     *       这里在 attach / 进入 ALL_APPS 后主动 {@code onUpdateScrollbar(0)}
+     *       （必要时直接置 0）让 thumb 立刻可见并可直接拖；</li>
+     *   <li><b>顶部搜索</b>：原生搜索框（{@code search_container_all_apps}）本来就在，
+     *       但透明模式下 {@code updateHeaderScroll} 会把搜索框背景
+     *       {@code setBackgroundColor(0)} 抹掉，看起来像没搜索框。透明开启时跳过
+     *       {@code updateHeaderScroll}，并给搜索框套上半透明胶囊底 + 浅色文字；
+     *       搜索功能本身保留原生实现（并补全结果超过 5 条的上限，见
+     *       {@link #fullAppTitleMatches}）；</li>
+     *   <li><b>背景透明</b>：ScrimView 的透明由 {@link QuickstepScrimHook} 负责；
+     *       这里补掉 AllApps 容器自己画的两块实色：{@code drawOnScrim} 的顶部
+     *       header 黑带、{@code dispatchDraw} 的底部导航栏遮罩。</li>
+     * </ol>
+     * 以上透明相关处理都由「抽屉 / 多任务背景透明」开关（{@code se_scrim_transparent}）
+     * 控制，关掉就完全回到原生样式。
+     */
+    private static void hookAospAllAppsEnhance(final ClassLoader cl) {
+        // ---- 1) 列数固定 5 列 ----
+        final Class<?> gridCls = XposedHelpers.findClassIfExists(CLS_AOSP_GRID_ADAPTER, cl);
+        if (gridCls != null) {
+            try {
+                XposedHelpers.findAndHookMethod(gridCls, "setAppsPerRow", int.class,
+                        new SafeHook() {
+                            @Override
+                            protected void safeBefore(MethodHookParam param) {
+                                int want = aospAllAppsColumns(param.thisObject);
+                                if (want > 0 && ((Integer) param.args[0]).intValue() != want) {
+                                    SafeHook.log("原生抽屉增强: 列数 "
+                                            + param.args[0] + " -> " + want);
+                                    param.args[0] = want;
+                                }
+                            }
+                        });
+            } catch (Throwable t) {
+                SafeHook.log("原生抽屉增强: hook setAppsPerRow 失败: " + t);
+            }
+        } else {
+            SafeHook.log("原生抽屉增强: 找不到 AllAppsGridAdapter");
+        }
+        // AlphabeticalAppsList.mNumAppsPerRow 是 final，构造时取 IDP.numColumns
+        // （桌面列数），不一定等于抽屉列数；不改会让行高 / 滚动条计算跟 5 列网格对不上。
+        final Class<?> alphaCls = XposedHelpers.findClassIfExists(CLS_AOSP_ALPHA_LIST, cl);
+        if (alphaCls != null) {
+            try {
+                XposedBridge.hookAllConstructors(alphaCls, new SafeHook() {
+                    @Override
+                    protected void safeAfter(MethodHookParam param) {
+                        int want = aospAllAppsColumns(param.thisObject);
+                        if (want > 0) {
+                            XposedHelpers.setIntField(param.thisObject, "mNumAppsPerRow", want);
+                        }
+                    }
+                });
+            } catch (Throwable t) {
+                SafeHook.log("原生抽屉增强: hook AlphabeticalAppsList 构造失败: " + t);
+            }
+        }
+        final Class<?> rvCls = XposedHelpers.findClassIfExists(CLS_AOSP_ALL_APPS_RV, cl);
+        if (rvCls != null) {
+            try {
+                XposedBridge.hookAllConstructors(rvCls, new SafeHook() {
+                    @Override
+                    protected void safeAfter(MethodHookParam param) {
+                        int want = aospAllAppsColumns(param.thisObject);
+                        if (want > 0) {
+                            XposedHelpers.setIntField(param.thisObject, "mNumAppsPerRow", want);
+                        }
+                    }
+                });
+            } catch (Throwable t) {
+                SafeHook.log("原生抽屉增强: hook AllAppsRecyclerView 构造失败: " + t);
+            }
+            // ---- 2) 滑块：记录 onUpdateScrollbar 结果 ----
+            try {
+                XposedHelpers.findAndHookMethod(rvCls, "onUpdateScrollbar", int.class,
+                        new SafeHook() {
+                            @Override
+                            protected void safeAfter(MethodHookParam param) {
+                                if (sFscUpdateLogCount >= 6) {
+                                    return;
+                                }
+                                sFscUpdateLogCount++;
+                                try {
+                                    Object sb = XposedHelpers.getObjectField(
+                                            param.thisObject, "mScrollbar");
+                                    int off = sb == null ? -99
+                                            : (Integer) XposedHelpers.callMethod(sb, "getThumbOffsetY");
+                                    View v = (View) param.thisObject;
+                                    SafeHook.log("原生抽屉滑块: onUpdateScrollbar dy=" + param.args[0]
+                                            + " off=" + off + " rvH=" + v.getHeight()
+                                            + " sbH=" + (sb instanceof View ? ((View) sb).getHeight() : -1));
+                                } catch (Throwable ignored) {
+                                }
+                            }
+                        });
+            } catch (Throwable t) {
+                SafeHook.log("原生抽屉增强: hook onUpdateScrollbar 失败: " + t);
+            }
+        }
+
+        // attach 之后（布局/数据可能还没好，延迟一点再刷一次）。
+        // 注意兼容层 findAndHookMethod 只认「声明类」：BaseRecyclerView 没声明
+        // onAttachedToWindow，挂到它上面会抛 NoSuchMethodError，所以挂到 View 上，
+        // 回调里再用 isInstance 过滤出 AllAppsRecyclerView。
+        final Class<?> baseRv = XposedHelpers.findClassIfExists(CLS_AOSP_BASE_RV, cl);
+        if (baseRv != null) {
+            try {
+                XposedBridge.hookAllMethods(View.class, "onAttachedToWindow", new SafeHook() {
+                    @Override
+                    protected void safeAfter(MethodHookParam param) {
+                        if (!baseRv.isInstance(param.thisObject)) {
+                            return;
+                        }
+                        View rv = (View) param.thisObject;
+                        scheduleAospScrollbarRefresh(rv, 600L, "attach");
+                        scheduleAospScrollbarRefresh(rv, 1500L, "attach2");
+                    }
+                });
+            } catch (Throwable t) {
+                SafeHook.log("原生抽屉增强: hook onAttachedToWindow 失败: " + t);
+            }
+        }
+
+        // 进入 ALL_APPS 状态时刷滑块、刷搜索框样式
+        Class<?> launcherCls = XposedHelpers.findClassIfExists("com.android.launcher3.Launcher", cl);
+        final Class<?> stateCls = XposedHelpers.findClassIfExists(CLS_LAUNCHER_STATE, cl);
+        if (launcherCls != null && stateCls != null) {
+            try {
+                final Object allAppsState = XposedHelpers.getStaticObjectField(stateCls, "ALL_APPS");
+                XposedHelpers.findAndHookMethod(launcherCls, "onStateSetStart", stateCls,
+                        new SafeHook() {
+                            @Override
+                            protected void safeAfter(MethodHookParam param) {
+                                if (param.args[0] != allAppsState) {
+                                    return;
+                                }
+                                SafeHook.log("原生抽屉增强: 进入 ALL_APPS(原生)");
+                                try {
+                                    Object apps = XposedHelpers.callMethod(param.thisObject, "getAppsView");
+                                    Object rv = apps == null ? null
+                                            : XposedHelpers.callMethod(apps, "getActiveRecyclerView");
+                                    if (rv instanceof View) {
+                                        scheduleAospScrollbarRefresh((View) rv, 350L, "allapps");
+                                        scheduleAospScrollbarRefresh((View) rv, 900L, "allapps2");
+                                        scheduleAospScrollbarRefresh((View) rv, 2000L, "allapps3");
+                                    }
+                                    if (apps != null) {
+                                        try {
+                                            Object sv = XposedHelpers.callMethod(apps, "getSearchView");
+                                            if (sv instanceof View) {
+                                                styleAospSearchBox((View) sv);
+                                            }
+                                        } catch (Throwable ignored) {
+                                        }
+                                    }
+                                    SafeHook.log("原生抽屉增强: getAppsView=" + apps + " activeRv=" + rv);
+                                } catch (Throwable t) {
+                                    SafeHook.log("原生抽屉增强: 取 activeRecyclerView 失败: " + t);
+                                }
+                            }
+                        });
+            } catch (Throwable t) {
+                SafeHook.log("原生抽屉增强: hook onStateSetStart 失败: " + t);
+            }
+        }
+
+        // ---- 3) 搜索 ----
+        Class<?> svCls = XposedHelpers.findClassIfExists(CLS_AOSP_SEARCH_VIEW, cl);
+        if (svCls != null) {
+            try {
+                XposedBridge.hookAllMethods(svCls, "initializeSearch", new SafeHook() {
+                    @Override
+                    protected void safeAfter(MethodHookParam param) {
+                        Object mv = null;
+                        try {
+                            mv = XposedHelpers.getObjectField(param.thisObject, "mAppsView");
+                        } catch (Throwable ignored) {
+                        }
+                        SafeHook.log("搜索诊断: initializeSearch mAppsView=" + mv);
+                        if (param.thisObject instanceof View) {
+                            styleAospSearchBox((View) param.thisObject);
+                        }
+                    }
+                });
+            } catch (Throwable t) {
+                SafeHook.log("搜索诊断: hook initializeSearch 失败: " + t);
+            }
+            try {
+                XposedBridge.hookAllMethods(svCls, "onSearchResult", new SafeHook() {
+                    @Override
+                    protected void safeBefore(MethodHookParam param) {
+                        Object items = param.args.length > 1 ? param.args[1] : null;
+                        int n = items instanceof java.util.Collection
+                                ? ((java.util.Collection<?>) items).size() : -1;
+                        SafeHook.log("搜索诊断: onSearchResult q=" + param.args[0] + " n=" + n);
+                    }
+                });
+            } catch (Throwable t) {
+                SafeHook.log("搜索诊断: hook onSearchResult 失败: " + t);
+            }
+        }
+
+        Class<?> barCls = XposedHelpers.findClassIfExists(CLS_AOSP_SEARCH_BAR, cl);
+        if (barCls != null) {
+            try {
+                XposedBridge.hookAllMethods(barCls, "afterTextChanged", new SafeHook() {
+                    @Override
+                    protected void safeAfter(MethodHookParam param) {
+                        Object q = null;
+                        Object algo = null;
+                        try {
+                            q = XposedHelpers.getObjectField(param.thisObject, "mQuery");
+                            algo = XposedHelpers.getObjectField(param.thisObject, "mSearchAlgorithm");
+                        } catch (Throwable ignored) {
+                        }
+                        SafeHook.log("搜索诊断: afterTextChanged q=" + q + " algo=" + algo);
+                    }
+                });
+            } catch (Throwable t) {
+                SafeHook.log("搜索诊断: hook afterTextChanged 失败: " + t);
+            }
+        }
+
+        Class<?> algoCls = XposedHelpers.findClassIfExists(CLS_AOSP_SEARCH_ALGO, cl);
+        if (algoCls != null) {
+            try {
+                XposedBridge.hookAllMethods(algoCls, "doSearch", new SafeHook() {
+                    @Override
+                    protected void safeBefore(MethodHookParam param) {
+                        SafeHook.log("搜索诊断: doSearch q=" + param.args[0]);
+                    }
+                });
+            } catch (Throwable t) {
+                SafeHook.log("搜索诊断: hook doSearch 失败: " + t);
+            }
+            try {
+                XposedBridge.hookAllMethods(algoCls, "getTitleMatchResult", new SafeHook() {
+                    @Override
+                    protected void safeAfter(MethodHookParam param) {
+                        Object r = param.getResult();
+                        int n = r instanceof java.util.Collection
+                                ? ((java.util.Collection<?>) r).size() : -1;
+                        SafeHook.log("搜索诊断: getTitleMatchResult q="
+                                + (param.args.length > 1 ? param.args[1] : "?") + " n=" + n);
+                        // 原生最多只返回 5 个（MAX_RESULTS_COUNT），抽屉里搜「ai」「deep」
+                        // 之类常见词会只出一半结果。命中上限时按同一套匹配规则重算全部。
+                        try {
+                            if (n == 5 && param.args.length > 1 && param.args[0] instanceof java.util.List) {
+                                java.util.ArrayList<Object> full =
+                                        fullAppTitleMatches(cl, (java.util.List<?>) param.args[0],
+                                                String.valueOf(param.args[1]));
+                                if (full != null) {
+                                    param.setResult(full);
+                                    SafeHook.log("搜索补全: 结果 " + n + " -> " + full.size()
+                                            + " (q=" + param.args[1] + ")");
+                                }
+                            }
+                        } catch (Throwable t) {
+                            SafeHook.log("搜索补全: 重算失败: " + t);
+                        }
+                    }
+                });
+            } catch (Throwable t) {
+                SafeHook.log("搜索诊断: hook getTitleMatchResult 失败: " + t);
+            }
+        }
+
+        if (alphaCls != null) {
+            try {
+                XposedBridge.hookAllMethods(alphaCls, "setSearchResults", new SafeHook() {
+                    @Override
+                    protected void safeAfter(MethodHookParam param) {
+                        int items = -1;
+                        try {
+                            java.util.List<?> l = (java.util.List<?>) XposedHelpers.getObjectField(
+                                    param.thisObject, "mAdapterItems");
+                            items = l == null ? -1 : l.size();
+                        } catch (Throwable ignored) {
+                        }
+                        SafeHook.log("搜索诊断: setSearchResults -> " + param.getResult()
+                                + " adapterItems=" + items);
+                    }
+                });
+            } catch (Throwable t) {
+                SafeHook.log("搜索诊断: hook setSearchResults 失败: " + t);
+            }
+        }
+
+        Class<?> aacCls = XposedHelpers.findClassIfExists(CLS_ALL_APPS_CONTAINER, cl);
+        if (aacCls != null) {
+            try {
+                XposedBridge.hookAllMethods(aacCls, "onSearchResultsChanged", new SafeHook() {
+                    @Override
+                    protected void safeBefore(MethodHookParam param) {
+                        SafeHook.log("搜索诊断: onSearchResultsChanged");
+                    }
+                });
+            } catch (Throwable t) {
+                SafeHook.log("搜索诊断: hook onSearchResultsChanged 失败: " + t);
+            }
+            // 原生在「设备搜索」模式下会把搜索框背景抹掉（drawOnScrim 里
+            // setBackground(null)），键盘弹出后顶部只剩一行裸文字看不出是输入框。
+            // 透明开启时 drawOnScrim 整个跳过（不画 header 黑带，也不动搜索框背景），
+            // 搜索框胶囊由 styleAospSearchBox 负责；透明关闭时保持原生，画完补回背景兜底。
+            try {
+                XposedBridge.hookAllMethods(aacCls, "drawOnScrim", new SafeHook() {
+                    @Override
+                    protected void safeBefore(MethodHookParam param) {
+                        if (aospScrimTransparent(param.thisObject)) {
+                            SafeHook.setResult(param, null);
+                        }
+                    }
+
+                    @Override
+                    protected void safeAfter(MethodHookParam param) {
+                        if (!aospScrimTransparent(param.thisObject)) {
+                            ensureAospSearchPill((View) param.thisObject);
+                        }
+                    }
+                });
+            } catch (Throwable t) {
+                SafeHook.log("搜索补全: hook drawOnScrim 失败: " + t);
+            }
+            // 透明开启时 updateHeaderScroll 会把搜索框背景 setBackgroundColor(0)
+            // （因为 mScrimColor 被 QuickstepScrimHook 清成了 0），直接跳过它，
+            // 搜索框背景由 styleAospSearchBox 设置的胶囊底保持住。
+            try {
+                XposedBridge.hookAllMethods(aacCls, "updateHeaderScroll", new SafeHook() {
+                    @Override
+                    protected void safeBefore(MethodHookParam param) {
+                        if (aospScrimTransparent(param.thisObject)) {
+                            SafeHook.setResult(param, null);
+                        }
+                    }
+                });
+            } catch (Throwable t) {
+                SafeHook.log("原生抽屉透明: hook updateHeaderScroll 失败: " + t);
+            }
+            // 透明开启时去掉底部导航栏的实色遮罩（dispatchDraw 里按这个高度画黑条）。
+            try {
+                XposedHelpers.findAndHookMethod(aacCls, "dispatchApplyWindowInsets",
+                        android.view.WindowInsets.class, new SafeHook() {
+                            @Override
+                            protected void safeAfter(MethodHookParam param) {
+                                if (aospScrimTransparent(param.thisObject)) {
+                                    try {
+                                        XposedHelpers.setIntField(
+                                                param.thisObject, "mNavBarScrimHeight", 0);
+                                    } catch (Throwable ignored) {
+                                    }
+                                }
+                            }
+                        });
+            } catch (Throwable t) {
+                SafeHook.log("原生抽屉透明: hook dispatchApplyWindowInsets 失败: " + t);
+            }
+        }
+
+        // ---- 滑块诊断：onDraw 是否被调用、画在哪 ----
+        Class<?> fscCls = XposedHelpers.findClassIfExists(
+                "com.android.launcher3.views.RecyclerViewFastScroller", cl);
+        if (fscCls != null) {
+            try {
+                XposedBridge.hookAllMethods(fscCls, "onDraw", new SafeHook() {
+                    @Override
+                    protected void safeBefore(MethodHookParam param) {
+                        if (sFscDrawLogCount >= 4) {
+                            return;
+                        }
+                        sFscDrawLogCount++;
+                        try {
+                            View v = (View) param.thisObject;
+                            int[] loc = new int[2];
+                            v.getLocationOnScreen(loc);
+                            SafeHook.log("滑块诊断: onDraw off="
+                                    + XposedHelpers.getObjectField(v, "mThumbOffsetY")
+                                    + " w=" + XposedHelpers.getObjectField(v, "mWidth")
+                                    + " vis=" + v.getVisibility()
+                                    + " shown=" + v.isShown()
+                                    + " alpha=" + v.getAlpha()
+                                    + " loc=" + loc[0] + "," + loc[1]
+                                    + " size=" + v.getWidth() + "x" + v.getHeight());
+                        } catch (Throwable ignored) {
+                        }
+                    }
+                });
+            } catch (Throwable t) {
+                SafeHook.log("滑块诊断: hook onDraw 失败: " + t);
+            }
+        }
+        SafeHook.log("原生抽屉增强: hook 已挂上");
+    }
+
+    /**
+     * 按原生 {@code StringMatcherUtility} 的规则重算全部标题匹配（突破原生 5 条上限）。
+     * 返回 null 表示环境不支持/失败，让调用方保留原结果。
+     */
+    private static java.util.ArrayList<Object> fullAppTitleMatches(
+            ClassLoader cl, java.util.List<?> apps, String query) {
+        try {
+            Class<?> smuCls = XposedHelpers.findClassIfExists(
+                    "com.android.launcher3.search.StringMatcherUtility", cl);
+            Class<?> matcherCls = XposedHelpers.findClassIfExists(
+                    "com.android.launcher3.search.StringMatcherUtility$StringMatcher", cl);
+            Class<?> itemCls = XposedHelpers.findClassIfExists(
+                    "com.android.launcher3.allapps.AllAppsGridAdapter$AdapterItem", cl);
+            if (smuCls == null || matcherCls == null || itemCls == null || query == null) {
+                return null;
+            }
+            Object matcher = XposedHelpers.callStaticMethod(matcherCls, "getInstance");
+            String q = query.toLowerCase();
+            java.util.ArrayList<Object> out = new java.util.ArrayList<>();
+            for (int i = 0; i < apps.size(); i++) {
+                Object info = apps.get(i);
+                Object title = null;
+                try {
+                    title = XposedHelpers.getObjectField(info, "title");
+                } catch (Throwable ignored) {
+                    try {
+                        title = XposedHelpers.callMethod(info, "getTitle");
+                    } catch (Throwable ignored2) {
+                    }
+                }
+                if (title == null) {
+                    continue;
+                }
+                boolean hit = Boolean.TRUE.equals(XposedHelpers.callStaticMethod(
+                        smuCls, "matches", q, String.valueOf(title), matcher));
+                if (hit) {
+                    int idx = out.size();
+                    Object item = XposedHelpers.callStaticMethod(
+                            itemCls, "asApp", idx, "", info, idx);
+                    out.add(item);
+                }
+            }
+            return out;
+        } catch (Throwable t) {
+            SafeHook.log("搜索补全: fullAppTitleMatches 失败: " + t);
+            return null;
+        }
+    }
+
+    /** 搜索框胶囊背景被原生抹掉时补回来，保证输入状态下仍看得出是搜索框（透明关闭时兜底）。 */
+    private static void ensureAospSearchPill(View appsView) {
+        try {
+            Object sc = XposedHelpers.getObjectField(appsView, "mSearchContainer");
+            if (!(sc instanceof View)) {
+                return;
+            }
+            View v = (View) sc;
+            if (v.getBackground() == null) {
+                int id = resId(v.getContext(), "bg_all_apps_searchbox", "drawable");
+                if (id != 0) {
+                    v.setBackgroundResource(id);
+                }
+            }
+        } catch (Throwable ignored) {
+        }
+    }
+
+    /**
+     * 「抽屉 / 多任务背景透明」开关是否开启（判定口径与 {@link QuickstepScrimHook} 一致：
+     * 读系统设置镜像键 {@code se_scrim_transparent}，默认开）。
+     *
+     * <p>{@code updateHeaderScroll} 在滚动时每帧都会调进来，加 2 秒 TTL 缓存避免频繁读设置。
+     */
+    private static boolean aospScrimTransparent(Object any) {
+        long now = android.os.SystemClock.uptimeMillis();
+        if (sScrimStamp != 0L && now - sScrimStamp < 2000L) {
+            return sScrimCached;
+        }
+        boolean value = true;
+        try {
+            Context ctx = null;
+            if (any instanceof Context) {
+                ctx = (Context) any;
+            } else if (any instanceof View) {
+                ctx = ((View) any).getContext();
+            } else if (any != null) {
+                Object l = XposedHelpers.getObjectField(any, "mLauncher");
+                if (l instanceof Context) {
+                    ctx = (Context) l;
+                }
+            }
+            if (ctx != null) {
+                value = Config.sysBool(ctx, "se_scrim_transparent", true);
+            }
+        } catch (Throwable ignored) {
+        }
+        sScrimCached = value;
+        sScrimStamp = now;
+        return value;
+    }
+
+    /**
+     * 透明模式下给顶部搜索框套上半透明胶囊底 + 白色文字。
+     *
+     * <p>原生 {@code search_container_all_apps} 的 preset 背景会在
+     * {@code updateHeaderScroll} 里被 {@code setBackgroundColor(0)} 抹成透明
+     * （QuickstepScrimHook 把 mScrimColor 清 0 之后），看起来顶部就没有搜索框了。
+     * 这里用同一个 GradientDrawable 实例反复复用，避免每帧分配。
+     */
+    private static void styleAospSearchBox(View sv) {
+        if (!(sv instanceof android.widget.TextView)) {
+            return;
+        }
+        try {
+            Context ctx = sv.getContext();
+            if (ctx == null || !aospScrimTransparent(ctx)) {
+                return;
+            }
+            if (sAospSearchPill == null) {
+                float d = ctx.getResources().getDisplayMetrics().density;
+                android.graphics.drawable.GradientDrawable g =
+                        new android.graphics.drawable.GradientDrawable();
+                g.setShape(android.graphics.drawable.GradientDrawable.RECTANGLE);
+                g.setCornerRadius(24f * d);
+                g.setColor(0x99000000);
+                g.setStroke(Math.max(1, (int) d), 0x33FFFFFF);
+                sAospSearchPill = g;
+            }
+            if (sv.getBackground() != sAospSearchPill) {
+                sv.setBackground(sAospSearchPill);
+            }
+            android.widget.TextView tv = (android.widget.TextView) sv;
+            tv.setTextColor(0xFFFFFFFF);
+            tv.setHintTextColor(0xCCFFFFFF);
+        } catch (Throwable t) {
+            SafeHook.log("原生抽屉搜索: 设置搜索框样式失败: " + t);
+        }
+    }
+
+    /**
+     * 读系统设置里的抽屉列数；默认 5 列（{@link #ALLAPPS_COLUMNS}），
+     * 只有显式把 {@code se_allapps_columns} 设成 3~8 时才覆盖。
+     */
+    private static int aospAllAppsColumns(Object any) {
+        try {
+            Context ctx = null;
+            if (any instanceof Context) {
+                ctx = (Context) any;
+            } else if (any instanceof View) {
+                ctx = ((View) any).getContext();
+            } else if (any != null) {
+                Object l = XposedHelpers.getObjectField(any, "mLauncher");
+                if (l instanceof Context) {
+                    ctx = (Context) l;
+                }
+            }
+            if (ctx != null) {
+                int v = android.provider.Settings.System.getInt(
+                        ctx.getContentResolver(), SETTING_ALLAPPS_COLUMNS, ALLAPPS_COLUMNS);
+                if (v >= 3 && v <= 8) {
+                    return v;
+                }
+            }
+        } catch (Throwable ignored) {
+        }
+        return ALLAPPS_COLUMNS;
+    }
+
+    /** 延迟调一次 {@code onUpdateScrollbar(0)}，让原生 fast scroller 的 thumb 立刻可见。 */
+    private static void scheduleAospScrollbarRefresh(final View rv, long delay, final String why) {
+        try {
+            if (rv == null) {
+                return;
+            }
+            rv.postDelayed(new Runnable() {
+                @Override
+                public void run() {
+                    try {
+                        if (!rv.isAttachedToWindow()) {
+                            return;
+                        }
+                        Object sb = XposedHelpers.callMethod(rv, "getScrollbar");
+                        try {
+                            XposedHelpers.callMethod(rv, "onUpdateScrollbar", 0);
+                        } catch (Throwable ignored) {
+                        }
+                        int off = sb == null ? -99
+                                : (Integer) XposedHelpers.callMethod(sb, "getThumbOffsetY");
+                        // 原生 onUpdateScrollbar 在刚打开、还没真正滚过时可能算出 -1
+                        // （mThumbOffsetY 的隐藏态）。只要内容确实超出一屏，
+                        // 直接把 thumb 放到轨道顶端并让滑块重绘，保证右侧有滑块可拖。
+                        if (off < 0 && sb != null) {
+                            try {
+                                int avail = (Integer) XposedHelpers.callMethod(
+                                        rv, "getAvailableScrollHeight");
+                                if (avail > 0) {
+                                    XposedHelpers.callMethod(sb, "setThumbOffsetY", 0);
+                                    if (sb instanceof View) {
+                                        View sbv = (View) sb;
+                                        if (sbv.getVisibility() != View.VISIBLE) {
+                                            sbv.setVisibility(View.VISIBLE);
+                                        }
+                                        sbv.invalidate();
+                                    }
+                                    off = 0;
+                                }
+                            } catch (Throwable ignored) {
+                            }
+                        }
+                        SafeHook.log("原生抽屉滑块: 刷新(" + why + ") rvH=" + rv.getHeight()
+                                + " sb=" + (sb instanceof View
+                                        ? ((View) sb).getHeight() + "x" + ((View) sb).getWidth()
+                                        : "null")
+                                + " off=" + off
+                                + (sb instanceof View ? (" geom=" + ((View) sb).getLeft() + ","
+                                        + ((View) sb).getTop() + "-" + ((View) sb).getRight() + ","
+                                        + ((View) sb).getBottom() + " vis=" + ((View) sb).getVisibility()
+                                        + " shown=" + ((View) sb).isShown()) : ""));
+                    } catch (Throwable t) {
+                        SafeHook.log("原生抽屉滑块: 刷新(" + why + ") 失败: " + t);
+                    }
+                }
+            }, delay);
+        } catch (Throwable ignored) {
+        }
     }
 }
