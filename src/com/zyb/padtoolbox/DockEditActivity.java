@@ -64,18 +64,18 @@ import java.util.Set;
  */
 public class DockEditActivity extends Activity {
 
-    private static final int BG = 0xFFF3F5FA;
-    private static final int CARD = 0xFFFFFFFF;
-    private static final int CARD_STROKE = 0x10000000;
-    private static final int DIVIDER = 0xFFEFF1F7;
-    private static final int TEXT = 0xFF12151B;
-    private static final int SUB = 0xFF7A808C;
-    /** 取不到系统动态色时的兜底主色（蓝），onCreate 里优先用系统 Material You 色。 */
-    private static final int FALLBACK_ACCENT = 0xFF2E6FD8;
+    /** 毛玻璃深色玻璃卡（半透明白），和主界面同一套视觉。 */
+    private static final int CARD = 0x2EFFFFFF;
+    private static final int CARD_STROKE = 0x36FFFFFF;
+    private static final int DIVIDER = 0x26FFFFFF;
+    private static final int TEXT = 0xFFF2F6FC;
+    private static final int SUB = 0xFFA7B3C6;
+    /** 取不到系统动态色时的兜底主色（亮蓝，深色玻璃上够醒目）。 */
+    private static final int FALLBACK_ACCENT = 0xFF5B9BFF;
 
     private int accent = FALLBACK_ACCENT;
     private int accentDeep = FALLBACK_ACCENT;
-    private int accentSoft = 0xFFE8F0FC;
+    private int accentSoft = 0x3AFFFFFF;
 
     /** 一行（一个快捷栏项）。 */
     private static final class Item {
@@ -101,16 +101,16 @@ public class DockEditActivity extends Activity {
         animateIn(contentBox);
     }
 
-    /** 取系统的 Material You 主色，和主界面同一套取色逻辑，两个页面观感一致。 */
+    /** 取系统的 Material You 主色；深色玻璃上用亮色档（200/100），文字才读得清。 */
     private void resolveColors() {
         try {
-            accent = getColor(android.R.color.system_accent1_600);
-            accentDeep = getColor(android.R.color.system_accent1_800);
+            accent = getColor(android.R.color.system_accent1_200);
+            accentDeep = getColor(android.R.color.system_accent1_100);
         } catch (Throwable t) {
             accent = FALLBACK_ACCENT;
             accentDeep = accent;
         }
-        accentSoft = mix(accent, CARD, 0.88f);
+        accentSoft = 0x3AFFFFFF;
     }
 
     @Override
@@ -122,15 +122,13 @@ public class DockEditActivity extends Activity {
     // ============================ 视图搭建 ============================
 
     private View buildRoot() {
-        getWindow().setStatusBarColor(BG);
-        getWindow().setNavigationBarColor(BG);
-        getWindow().getDecorView().setSystemUiVisibility(
-                View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR
-                        | View.SYSTEM_UI_FLAG_LIGHT_NAVIGATION_BAR);
+        // 玻璃风格：状态栏/导航栏半透明压暗，图标白色
+        getWindow().setStatusBarColor(0x59000000);
+        getWindow().setNavigationBarColor(0x59000000);
 
         LinearLayout root = new LinearLayout(this);
         root.setOrientation(LinearLayout.VERTICAL);
-        root.setBackgroundColor(BG);
+        root.setBackground(GlassTheme.background(this));
         root.setPadding(dp(16), dp(12), dp(16), dp(24));
 
         // ---- 顶部标题栏 ----
@@ -479,7 +477,7 @@ public class DockEditActivity extends Activity {
             TextView del = new TextView(this);
             del.setText("移除");
             del.setTextSize(13);
-            del.setTextColor(0xFFD9534F);
+            del.setTextColor(0xFFFF7B7B);
             del.setPadding(dp(8), dp(6), dp(4), dp(6));
             del.setOnClickListener(new View.OnClickListener() {
                 @Override
@@ -498,7 +496,7 @@ public class DockEditActivity extends Activity {
         TextView v = new TextView(this);
         v.setText(text);
         v.setTextSize(18);
-        v.setTextColor(enabled ? accent : 0xFFC5C9D4);
+        v.setTextColor(enabled ? accent : 0x66FFFFFF);
         v.setGravity(Gravity.CENTER);
         v.setEnabled(enabled);
         v.setAlpha(enabled ? 1f : 0.4f);
@@ -729,7 +727,8 @@ public class DockEditActivity extends Activity {
         LinearLayout c = new LinearLayout(this);
         c.setOrientation(LinearLayout.VERTICAL);
         c.setBackground(plainCard(18));
-        c.setElevation(dp(2));
+        // 玻璃卡片不叠阴影：半透明底 + 描边已经足够分层
+        c.setElevation(0);
         return c;
     }
 

@@ -69,17 +69,15 @@ public class MainActivity extends Activity {
     /** 心跳视为「刚注入」的有效期。 */
     private static final long HB_FRESH = 5 * 60 * 1000L;
 
-    /** 页面底色（浅冷灰）与卡片白。 */
-    private static final int BG = 0xFFF3F5FA;
-    private static final int CARD = 0xFFFFFFFF;
-    /** 卡片细描边：极淡的黑，让白卡片在亮壁纸/浅底上都有一条干净的轮廓。 */
-    private static final int CARD_STROKE = 0x10000000;
-    private static final int DIVIDER = 0xFFEFF1F7;
-    private static final int TEXT = 0xFF12151B;
-    private static final int SUB = 0xFF7A808C;
-    private static final int CHEVRON = 0xFFB6BCC7;
-    /** 取不到系统动态色时的兜底主色（蓝）。 */
-    private static final int FALLBACK_ACCENT = 0xFF2563EB;
+    /** 毛玻璃深色玻璃卡（半透明白），叠在虚化壁纸 + 深色 scrim 上。 */
+    private static final int CARD = 0x2EFFFFFF;
+    private static final int CARD_STROKE = 0x36FFFFFF;
+    private static final int DIVIDER = 0x26FFFFFF;
+    private static final int TEXT = 0xFFF2F6FC;
+    private static final int SUB = 0xFFA7B3C6;
+    private static final int CHEVRON = 0x8FFFFFFF;
+    /** 取不到系统动态色时的兜底主色（亮蓝，深色玻璃上够醒目）。 */
+    private static final int FALLBACK_ACCENT = 0xFF5B9BFF;
 
     private SharedPreferences prefs;
     private ScrollView scroll;
@@ -123,11 +121,9 @@ public class MainActivity extends Activity {
         StatusStore.load(this);
         resolveColors();
 
-        getWindow().setStatusBarColor(BG);
-        getWindow().setNavigationBarColor(BG);
-        getWindow().getDecorView().setSystemUiVisibility(
-                View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR
-                        | View.SYSTEM_UI_FLAG_LIGHT_NAVIGATION_BAR);
+        // 玻璃风格：状态栏/导航栏半透明压暗，图标白色（不加深色文字 flag）
+        getWindow().setStatusBarColor(0x59000000);
+        getWindow().setNavigationBarColor(0x59000000);
 
         if (useWideLayout()) {
             // 平板 / 宽窗口：左侧分类侧边栏常驻，右侧直接显示内容，不再点卡片进二级页
@@ -138,7 +134,7 @@ public class MainActivity extends Activity {
 
         // 窄窗口（浮动窗口等）：退回「一级分类卡片 → 二级页」的单栏导航
         scroll = new ScrollView(this);
-        scroll.setBackgroundColor(BG);
+        scroll.setBackground(GlassTheme.background(this));
         scroll.setFillViewport(true);
         root = new LinearLayout(this);
         root.setOrientation(LinearLayout.VERTICAL);
@@ -331,7 +327,7 @@ public class MainActivity extends Activity {
         LinearLayout outer = new LinearLayout(this);
         outer.setOrientation(LinearLayout.HORIZONTAL);
         outer.setPadding(dp(12), dp(12), dp(12), dp(12));
-        outer.setBackgroundColor(BG);
+        outer.setBackground(GlassTheme.background(this));
 
         // ---- 左侧边栏 ----
         LinearLayout sidebar = new LinearLayout(this);
@@ -428,7 +424,8 @@ public class MainActivity extends Activity {
         contentWrap.addView(bar, matchWc());
 
         ScrollView sv = new ScrollView(this);
-        sv.setBackgroundColor(BG);
+        // 内容区保持透明，让虚化壁纸透出来（毛玻璃效果）
+        sv.setBackgroundColor(0x00000000);
         sv.setFillViewport(true);
         contentBody = new LinearLayout(this);
         contentBody.setOrientation(LinearLayout.VERTICAL);
@@ -574,7 +571,7 @@ public class MainActivity extends Activity {
         row.setPadding(dp(10), dp(10), dp(10), dp(6));
         GradientDrawable bg = new GradientDrawable();
         bg.setCornerRadius(dp(12));
-        bg.setColor(active ? accentSoft : 0xFFFDECEC);
+        bg.setColor(active ? accentSoft : 0x35F87171);
         row.setBackground(bg);
 
         View dot = new View(this);
@@ -855,7 +852,7 @@ public class MainActivity extends Activity {
         card.setPadding(dp(18), dp(16), dp(18), dp(16));
         GradientDrawable bg = new GradientDrawable();
         bg.setCornerRadius(dp(22));
-        bg.setColor(active ? accentSoft : 0xFFFDECEC);
+        bg.setColor(active ? accentSoft : 0x35F87171);
         bg.setStroke(dp(1), CARD_STROKE);
         card.setBackground(bg);
 
@@ -1880,7 +1877,8 @@ public class MainActivity extends Activity {
         LinearLayout card = new LinearLayout(this);
         card.setOrientation(LinearLayout.VERTICAL);
         card.setBackground(plainCard(22));
-        card.setElevation(dp(2));
+        // 玻璃卡片不叠阴影：半透明底 + 描边已经足够分层
+        card.setElevation(0);
         return card;
     }
 
@@ -1934,7 +1932,7 @@ public class MainActivity extends Activity {
         button.setAllCaps(false);
         button.setTextSize(15);
         button.setTypeface(null, android.graphics.Typeface.BOLD);
-        button.setTextColor(primary ? CARD : accent);
+        button.setTextColor(primary ? 0xFFFFFFFF : accentLight);
         button.setStateListAnimator(null);
         GradientDrawable bg = new GradientDrawable();
         bg.setCornerRadius(dp(16));
@@ -1944,7 +1942,7 @@ public class MainActivity extends Activity {
             button.setElevation(dp(3));
         } else {
             bg.setColor(CARD);
-            bg.setStroke(dp(1), mix(accent, CARD, 0.82f));
+            bg.setStroke(dp(1), alpha(accentLight, 130));
         }
         button.setBackground(ripple(bg, 16, primary ? 0x33FFFFFF : alpha(accent, 70)));
         pressScale(button, 0.97f);
@@ -2232,15 +2230,15 @@ public class MainActivity extends Activity {
 
     // ============================ 工具 ============================
 
-    /** 取系统的 Material You 主色；取不到就用兜底蓝，深浅两档自己调。 */
+    /** 取系统的 Material You 主色；深色玻璃上要用亮色档（200/100），文字才读得清。 */
     private void resolveColors() {
         try {
-            accent = getColor(android.R.color.system_accent1_600);
+            accent = getColor(android.R.color.system_accent1_200);
         } catch (Throwable t) {
             accent = FALLBACK_ACCENT;
         }
         try {
-            accentDeep = getColor(android.R.color.system_accent1_800);
+            accentDeep = getColor(android.R.color.system_accent1_100);
         } catch (Throwable t) {
             accentDeep = accent;
         }
@@ -2249,7 +2247,8 @@ public class MainActivity extends Activity {
         } catch (Throwable t) {
             accentLight = accent;
         }
-        accentSoft = mix(accent, CARD, 0.86f);
+        // 选中/激活底色：白色玻璃高亮，不跟主色走（跟主色走会在深色壁纸上发闷）
+        accentSoft = 0x3AFFFFFF;
     }
 
     private Drawable appIcon() {
