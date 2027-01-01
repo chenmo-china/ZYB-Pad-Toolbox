@@ -201,6 +201,29 @@ public final class Config {
     public static final int ICON_SCALE_MAX = 120;
     public static final int ICON_SCALE_DEFAULT = 85;
 
+    // ---- 快捷栏（作业帮学习桌面底部那排 Dock：名师课 / 练习 / 金牌备考 …）----
+    /** 快捷栏自定义（默认关）：打开后按 {@link #KEY_DOCK_HIDDEN}/{@link #KEY_DOCK_ORDER} 裁剪、排序。 */
+    public static final String KEY_DOCK_CUSTOM = "dock_custom";
+    /** 隐藏的快捷栏项（逗号分隔的包名）。 */
+    public static final String KEY_DOCK_HIDDEN = "dock_hidden";
+    /** 快捷栏顺序（完整包名列表，逗号分隔）；空 = 保持原生顺序。 */
+    public static final String KEY_DOCK_ORDER = "dock_order";
+    /** 快捷栏在「更多应用 / 我的应用」页也始终显示（默认开）。 */
+    public static final String KEY_DOCK_ALLAPPS = "dock_allapps";
+    /**
+     * 额外添加到快捷栏的第三方应用（base64，格式 {@code pkg|label;pkg|label}）。
+     * 模块在填充快捷栏时用它们构造 DockElement 追加到原生项目后面。
+     */
+    public static final String KEY_DOCK_EXTRA = "dock_extra";
+    /**
+     * 模块导出的当前快捷栏项（base64，格式 {@code pkg|label;pkg|label}），由
+     * {@code ConfigProvider} 的 {@code putDockItems} 用 root 写进 Settings.System，
+     * 工具箱的「快捷栏自定义」页读它来列项目。不是开关，不参与 prefs。
+     */
+    public static final String SYS_DOCK_ITEMS = "se_dock_items";
+    /** 额外添加的第三方应用项（base64，同 {@link #KEY_DOCK_EXTRA} 的格式）。 */
+    public static final String SYS_DOCK_EXTRA = "se_dock_extra";
+
     /**
      * 大卡高度拉到「两行小卡」那么高，默认关。
      *
@@ -607,6 +630,21 @@ public final class Config {
         }
         if (KEY_DRAWER_WALLPAPER.equals(prefsKey)) {
             return "se_drawer_wallpaper";
+        }
+        if (KEY_DOCK_CUSTOM.equals(prefsKey)) {
+            return "se_dock_custom";
+        }
+        if (KEY_DOCK_HIDDEN.equals(prefsKey)) {
+            return "se_dock_hidden";
+        }
+        if (KEY_DOCK_ORDER.equals(prefsKey)) {
+            return "se_dock_order";
+        }
+        if (KEY_DOCK_ALLAPPS.equals(prefsKey)) {
+            return "se_dock_allapps";
+        }
+        if (KEY_DOCK_EXTRA.equals(prefsKey)) {
+            return "se_dock_extra";
         }
         if (KEY_BIG_CARD_TALL.equals(prefsKey)) {
             return "se_big_card_tall";

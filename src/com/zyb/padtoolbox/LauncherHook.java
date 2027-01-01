@@ -491,6 +491,9 @@ public final class LauncherHook {
             // MyAppFragment.fragmentShow() 在 SDK==31 写死 goToState(NORMAL)，
             // 抽屉打开时被 ViewPager 页面回调触发会把抽屉当场关掉（闪一下）。
             hookMyAppFragmentGuard(cl);
+            // 底部快捷栏（名师课 / 练习 / 金牌备考…）：可隐藏/排序，且切到「更多」页时始终显示
+            hookDockCustom(cl);
+            hookDockInMyApp(cl);
             // 原生应用抽屉：作业帮把抽屉藏起来了（include 1dp+gone、setVisibility 写死
             // GONE、onFinishInflate 没了 rebindAdapters、TransitionController 的
             // setProgress 没了位移）。这里把这几处补回去，让原生 AllApps 能显示、
@@ -6064,6 +6067,782 @@ public final class LauncherHook {
             SafeHook.log("主页切页守卫已挂上");
         } catch (Throwable t) {
             SafeHook.log("主页切页守卫 hook 失败: " + t);
+        }
+    }
+
+    // ==================== 快捷栏（作业帮学习桌面底部 Dock） ====================
+
+    /** 上次导出给工具箱的快捷栏项（base64）；没变化就不再调 provider。 */
+    private static volatile String sDockItemsExported;
+
+    /** 最近一次 fillDockContainerView 传入的完整项目列表（过滤前），供 after 导出。 */
+    private static volatile java.util.List<?> sDockAllItems;
+
+    /** 最近一次 fillDockContainerView 的宿主 fragment / scope / 原始列表：设置变更时即时重刷用。 */
+    private static volatile Object sDockFragment;
+    private static volatile Object sDockScope;
+    private static volatile java.util.List<?> sDockOrigList;
+    private static volatile boolean sDockObserverRegistered;
+    private static volatile android.os.Handler sDockMainHandler;
+    private static final Runnable sDockRefreshTask = new Runnable() {
+        @Override
+        public void run() {
+            refreshDockCustom();
+        }
+    };
+
+    /** DockElement 类与构造器（构造第三方应用的快捷栏项用）。 */
+    private static volatile Class<?> sDockElementCls;
+    private static volatile java.lang.reflect.Constructor<?> sDockElementCtor;
+    private static volatile ClassLoader sDockCl;
+
+    /** 「更多」页期间被临时借到顶层的快捷栏视图，及其原始位置（离开时还回去）。 */
+    private static View sLeasedDock;
+    private static ViewGroup sLeasedDockParent;
+    private static int sLeasedDockIndex = -1;
+    private static ViewGroup.LayoutParams sLeasedDockLp;
+
+    /** 「更多」页（MyAppFragment）的根视图，用于判断它此刻是否还在屏幕里。 */
+    private static volatile View sMyAppView;
+
+    /**
+     * 快捷栏自定义：hook {@code MySubjectK12GroupFragment.fillDockContainerView}。
+     *
+     * <p>作业帮把底部快捷栏（名师课 / 练习 / 金牌备考 …）的数据写死在
+     * {@code DockDataSource}，按年级选一组，fragment 拿到 {@code List<DockElement>}
+     * 后逐个 new {@code DockView} 塞进容器。这里在 list 进 fragment 之前做过滤
+     * （隐藏项）和排序（自定义顺序），再把结果写回参数。
+     *
+     * <p>同时把当前实际项目（包名 + 显示名）导出给工具箱：桌面进程没有写
+     * {@code Settings.System} 的权限，所以走模块 App 的 ContentProvider
+     * （{@code putDockItems}），由那边用 root 写镜像键 {@code se_dock_items}。
+     */
+    private static void hookDockCustom(ClassLoader cl) {
+        try {
+            sDockCl = cl;
+            Class<?> frag = XposedHelpers.findClassIfExists(
+                    "com.android.launcher3.mysubject.presentation.fragment"
+                            + ".MySubjectK12GroupFragment", cl);
+            if (frag == null) {
+                SafeHook.log("快捷栏自定义: 找不到 MySubjectK12GroupFragment");
+                return;
+            }
+            java.lang.reflect.Method target = null;
+            for (java.lang.reflect.Method m : frag.getDeclaredMethods()) {
+                if ("fillDockContainerView".equals(m.getName())) {
+                    target = m;
+                    break;
+                }
+            }
+            if (target == null) {
+                SafeHook.log("快捷栏自定义: 找不到 fillDockContainerView");
+                return;
+            }
+            XposedBridge.hookMethod(target, new SafeHook() {
+                @Override
+                protected void safeBefore(MethodHookParam param) {
+                    if (param.args == null || param.args.length < 2
+                            || !(param.args[1] instanceof java.util.List)) {
+                        return;
+                    }
+                    Context ctx = dockContext(param.thisObject);
+                    if (ctx == null) {
+                        return;
+                    }
+                    java.util.List<?> src = (java.util.List<?>) param.args[1];
+                    if (src.isEmpty()) {
+                        return;
+                    }
+                    try {
+                        sDockFragment = param.thisObject;
+                        sDockScope = param.args[0];
+                        sDockAllItems = new java.util.ArrayList<Object>(src);
+                        sDockOrigList = new java.util.ArrayList<Object>(src);
+                    } catch (Throwable ignored) {
+                    }
+                    registerDockObserver(ctx);
+                    if (!Config.sysBool(ctx, "se_dock_custom", false)) {
+                        return;
+                    }
+                    try {
+                        java.util.Set<String> hidden = splitPkgs(
+                                Config.sysString(ctx, "se_dock_hidden", ""));
+                        final java.util.Map<String, Integer> rank =
+                                new java.util.HashMap<String, Integer>();
+                        java.util.List<String> order = splitPkgList(
+                                Config.sysString(ctx, "se_dock_order", ""));
+                        for (int i = 0; i < order.size(); i++) {
+                            rank.put(order.get(i), i);
+                        }
+                        java.util.List<Object> kept = new java.util.ArrayList<Object>();
+                        java.util.List<Object> dividers = new java.util.ArrayList<Object>();
+                        for (Object el : src) {
+                            if (el == null) {
+                                continue;
+                            }
+                            boolean divider = false;
+                            try {
+                                Object d = XposedHelpers.callMethod(el, "isDivider");
+                                divider = Boolean.TRUE.equals(d);
+                            } catch (Throwable ignored) {
+                            }
+                            if (divider) {
+                                dividers.add(el);
+                                continue;
+                            }
+                            String pkg = dockPkg(el);
+                            if (pkg != null && hidden.contains(pkg)) {
+                                continue;
+                            }
+                            kept.add(el);
+                        }
+                        // 额外添加的第三方应用（se_dock_extra）：构造 DockElement 追加进列表
+                        try {
+                            java.util.List<String[]> extras = parseDockPairs(base64Text(
+                                    Config.sysString(ctx, "se_dock_extra", "")));
+                            if (!extras.isEmpty()) {
+                                java.util.Set<String> have = new java.util.HashSet<String>();
+                                for (Object el : kept) {
+                                    String p = dockPkg(el);
+                                    if (p != null) {
+                                        have.add(p);
+                                    }
+                                }
+                                for (String[] pair : extras) {
+                                    String pkg = pair[0];
+                                    if (have.contains(pkg) || hidden.contains(pkg)) {
+                                        continue;
+                                    }
+                                    Object el = newDockElement(pkg, pair[1]);
+                                    if (el != null) {
+                                        kept.add(el);
+                                        have.add(pkg);
+                                    }
+                                }
+                            }
+                        } catch (Throwable t) {
+                            SafeHook.log("快捷栏自定义: 处理额外应用失败 " + t);
+                        }
+                        if (!rank.isEmpty()) {
+                            java.util.Collections.sort(kept, new java.util.Comparator<Object>() {
+                                @Override
+                                public int compare(Object a, Object b) {
+                                    String pa = dockPkg(a);
+                                    String pb = dockPkg(b);
+                                    int ra = pa != null && rank.containsKey(pa)
+                                            ? rank.get(pa) : Integer.MAX_VALUE;
+                                    int rb = pb != null && rank.containsKey(pb)
+                                            ? rank.get(pb) : Integer.MAX_VALUE;
+                                    return ra < rb ? -1 : (ra > rb ? 1 : 0);
+                                }
+                            });
+                        }
+                        java.util.List<Object> out = new java.util.ArrayList<Object>(kept);
+                        out.addAll(dividers);
+                        param.args[1] = out;
+                        SafeHook.log("快捷栏自定义: 过滤排序 " + src.size()
+                                + " -> " + out.size());
+                    } catch (Throwable t) {
+                        SafeHook.log("快捷栏自定义: 处理失败 " + t);
+                    }
+                }
+
+                @Override
+                protected void safeAfter(MethodHookParam param) {
+                    try {
+                        exportDockItems(dockActivity(param.thisObject), sDockAllItems);
+                    } catch (Throwable ignored) {
+                    }
+                }
+            });
+            SafeHook.log("快捷栏自定义 hook 已挂上");
+        } catch (Throwable t) {
+            SafeHook.log("快捷栏自定义 hook 失败: " + t);
+        }
+    }
+
+    /** fragment 的 activity，取不到退回当前 Application。 */
+    private static Context dockContext(Object fragment) {
+        try {
+            Object a = XposedHelpers.callMethod(fragment, "getActivity");
+            if (a instanceof Context) {
+                return (Context) a;
+            }
+        } catch (Throwable ignored) {
+        }
+        return currentAppContext();
+    }
+
+    private static Activity dockActivity(Object fragment) {
+        try {
+            Object a = XposedHelpers.callMethod(fragment, "getActivity");
+            if (a instanceof Activity) {
+                return (Activity) a;
+            }
+        } catch (Throwable ignored) {
+        }
+        Context c = currentAppContext();
+        return c instanceof Activity ? (Activity) c : null;
+    }
+
+    private static String dockPkg(Object dockElement) {
+        try {
+            Object v = XposedHelpers.callMethod(dockElement, "getPackageName");
+            return v == null ? null : String.valueOf(v);
+        } catch (Throwable t) {
+            return null;
+        }
+    }
+
+    private static java.util.List<String> splitPkgList(String s) {
+        java.util.List<String> out = new java.util.ArrayList<String>();
+        if (s == null) {
+            return out;
+        }
+        for (String p : s.split(",")) {
+            String v = p.trim();
+            if (!v.isEmpty()) {
+                out.add(v);
+            }
+        }
+        return out;
+    }
+
+    private static java.util.Set<String> splitPkgs(String s) {
+        return new java.util.HashSet<String>(splitPkgList(s));
+    }
+
+    /** 设置变化监听：编辑页改完 se_dock_* 后不等重启桌面，立刻按新配置重刷快捷栏。 */
+    private static void registerDockObserver(Context ctx) {
+        if (sDockObserverRegistered) {
+            return;
+        }
+        sDockObserverRegistered = true;
+        try {
+            sDockMainHandler = new android.os.Handler(android.os.Looper.getMainLooper());
+            android.database.ContentObserver obs =
+                    new android.database.ContentObserver(sDockMainHandler) {
+                        @Override
+                        public void onChange(boolean selfChange) {
+                            onChange(selfChange, null);
+                        }
+
+                        @Override
+                        public void onChange(boolean selfChange, android.net.Uri uri) {
+                            try {
+                                sDockMainHandler.removeCallbacks(sDockRefreshTask);
+                                sDockMainHandler.postDelayed(sDockRefreshTask, 150L);
+                            } catch (Throwable ignored) {
+                            }
+                        }
+                    };
+            android.content.ContentResolver cr = ctx.getContentResolver();
+            cr.registerContentObserver(android.provider.Settings.System
+                    .getUriFor("se_dock_custom"), false, obs);
+            cr.registerContentObserver(android.provider.Settings.System
+                    .getUriFor("se_dock_hidden"), false, obs);
+            cr.registerContentObserver(android.provider.Settings.System
+                    .getUriFor("se_dock_order"), false, obs);
+            cr.registerContentObserver(android.provider.Settings.System
+                    .getUriFor("se_dock_extra"), false, obs);
+            SafeHook.log("快捷栏自定义: 设置监听已注册（改完即时生效）");
+        } catch (Throwable t) {
+            SafeHook.log("快捷栏自定义: 注册监听失败 " + t);
+        }
+    }
+
+    /** 用保存的 fragment / scope / 原始列表，重新调用 fillDockContainerView 套用最新自定义。 */
+    private static void refreshDockCustom() {
+        try {
+            Object fragment = sDockFragment;
+            Object scope = sDockScope;
+            java.util.List<?> orig = sDockOrigList;
+            if (fragment == null || scope == null || orig == null) {
+                return;
+            }
+            Object a = XposedHelpers.callMethod(fragment, "getActivity");
+            if (!(a instanceof Activity)) {
+                return;
+            }
+            XposedHelpers.callMethod(fragment, "fillDockContainerView", scope,
+                    new java.util.ArrayList<Object>(orig));
+            SafeHook.log("快捷栏自定义: 已即时刷新");
+        } catch (Throwable t) {
+            SafeHook.log("快捷栏自定义: 即时刷新失败 " + t);
+        }
+    }
+
+    private static String base64Text(String raw) {
+        if (raw == null || raw.isEmpty()) {
+            return "";
+        }
+        try {
+            return new String(android.util.Base64.decode(raw, android.util.Base64.NO_WRAP),
+                    "UTF-8");
+        } catch (Throwable t) {
+            return raw;
+        }
+    }
+
+    /** 解析 {@code pkg|label;pkg|label} 成 [pkg, label] 列表。 */
+    private static java.util.List<String[]> parseDockPairs(String text) {
+        java.util.List<String[]> out = new java.util.ArrayList<String[]>();
+        if (text == null || text.isEmpty()) {
+            return out;
+        }
+        for (String part : text.split(";")) {
+            if (part.isEmpty()) {
+                continue;
+            }
+            String[] kv = part.split("\\|", 2);
+            String pkg = kv[0].trim();
+            if (pkg.isEmpty()) {
+                continue;
+            }
+            String label = kv.length > 1 && kv[1].trim().length() > 0
+                    ? kv[1].trim() : pkg;
+            out.add(new String[]{pkg, label});
+        }
+        return out;
+    }
+
+    /**
+     * 构造一个指向第三方应用的 {@code DockElement}：
+     * {@code (false, 0, 0, label, pkg, "", null, null)} ——
+     * drawableId=0/iconUrl=null/appInfo=null 时 DockView 会走 loadAppInfo() 从包管理器
+     * 取应用图标和名称；点击由 doDockerJumpClick 用包名启动。
+     */
+    private static Object newDockElement(String pkg, String label) {
+        try {
+            ClassLoader cl = sDockCl;
+            if (cl == null) {
+                return null;
+            }
+            if (sDockElementCls == null) {
+                sDockElementCls = XposedHelpers.findClassIfExists(
+                        "com.zuoyebang.iot.pad.launcher.mysubject.domain.model.DockElement", cl);
+                if (sDockElementCls == null) {
+                    SafeHook.log("快捷栏自定义: 找不到 DockElement");
+                    return null;
+                }
+            }
+            if (sDockElementCtor == null) {
+                Class<?> appInfoCls = XposedHelpers.findClassIfExists(
+                        "com.zuoyebang.iot.tools.AppUtils$AppInfo", cl);
+                sDockElementCtor = sDockElementCls.getDeclaredConstructor(
+                        boolean.class, int.class, int.class,
+                        String.class, String.class, String.class, String.class,
+                        appInfoCls);
+            }
+            String text = (label == null || label.isEmpty()) ? pkg : label;
+            return sDockElementCtor.newInstance(Boolean.FALSE, Integer.valueOf(0),
+                    Integer.valueOf(0), text, pkg, "", null, null);
+        } catch (Throwable t) {
+            SafeHook.log("快捷栏自定义: 构造第三方项失败 " + pkg + " " + t);
+            return null;
+        }
+    }
+
+    /**
+     * 把当前快捷栏的项目（包名 + 显示名）收集起来导出给工具箱。
+     *
+     * <p>注意 {@code ExpandableDockView.addElementView} 内部是 {@code post(...)} 异步
+     * addView，{@code fillDockContainerView} 返回时子视图还没真正加进容器，所以优先用
+     * 传入项目的完整列表（过滤前，{@link #sDockAllItems}）同步构建；列表不可用时再
+     * 退回从 {@code dock_navi_container} 的子视图读（{@code dockElement}/{@code textView}）。
+     */
+    private static void exportDockItems(Activity act, java.util.List<?> items) {
+        if (act == null) {
+            SafeHook.log("快捷栏自定义: 收集跳过 activity=null");
+            return;
+        }
+        try {
+            StringBuilder sb = new StringBuilder();
+            java.util.Set<String> seen = new java.util.HashSet<String>();
+            if (items != null) {
+                for (Object el : items) {
+                    if (el == null) {
+                        continue;
+                    }
+                    try {
+                        if (Boolean.TRUE.equals(XposedHelpers.callMethod(el, "isDivider"))) {
+                            continue;
+                        }
+                    } catch (Throwable ignored) {
+                    }
+                    String pkg = dockPkg(el);
+                    if (pkg == null || pkg.isEmpty() || !seen.add(pkg)) {
+                        continue;
+                    }
+                    String label = dockLabel(act, pkg, el);
+                    if (sb.length() > 0) {
+                        sb.append(';');
+                    }
+                    sb.append(pkg).append('|').append(label);
+                }
+            }
+            if (sb.length() == 0) {
+                int dockId = idOf(act, "dock_navi_container");
+                View dock = dockId == 0 ? null
+                        : act.getWindow().getDecorView().findViewById(dockId);
+                if (dock instanceof ViewGroup) {
+                    ViewGroup box = (ViewGroup) dock;
+                    for (int i = 0; i < box.getChildCount(); i++) {
+                        View child = box.getChildAt(i);
+                        if (child == null) {
+                            continue;
+                        }
+                        String pkg = null;
+                        try {
+                            Object el = XposedHelpers.getObjectField(child, "dockElement");
+                            if (el != null) {
+                                pkg = dockPkg(el);
+                            }
+                        } catch (Throwable ignored) {
+                        }
+                        if (pkg == null || pkg.isEmpty() || !seen.add(pkg)) {
+                            continue;
+                        }
+                        String label = "";
+                        try {
+                            Object tv = XposedHelpers.getObjectField(child, "textView");
+                            if (tv instanceof android.widget.TextView) {
+                                label = String.valueOf(((android.widget.TextView) tv).getText());
+                            }
+                        } catch (Throwable ignored) {
+                        }
+                        label = cleanDockLabel(label, pkg);
+                        if (sb.length() > 0) {
+                            sb.append(';');
+                        }
+                        sb.append(pkg).append('|').append(label);
+                    }
+                }
+            }
+            if (sb.length() == 0) {
+                SafeHook.log("快捷栏自定义: 收集跳过 无有效项");
+                return;
+            }
+            String b64 = android.util.Base64.encodeToString(
+                    sb.toString().getBytes("UTF-8"), android.util.Base64.NO_WRAP);
+            if (b64.equals(sDockItemsExported)) {
+                return;
+            }
+            sDockItemsExported = b64;
+            final Context app = act.getApplicationContext();
+            final String payload = b64;
+            new Thread(new Runnable() {
+                @Override
+                public void run() {
+                    try {
+                        Bundle b = new Bundle();
+                        b.putString("items", payload);
+                        app.getContentResolver().call(
+                                android.net.Uri.parse("content://com.zyb.padtoolbox.config"),
+                                "putDockItems", null, b);
+                        SafeHook.log("快捷栏自定义: 已导出当前项目");
+                    } catch (Throwable t) {
+                        SafeHook.log("快捷栏自定义: 导出失败 " + t);
+                    }
+                }
+            }, "se-dock-export").start();
+        } catch (Throwable t) {
+            SafeHook.log("快捷栏自定义: 收集失败 " + t);
+        }
+    }
+
+    /** 取 DockElement 的显示名：先 getText()，不行再从 dock 的 elementMap 拿 DockView.textView。 */
+    private static String dockLabel(Activity act, String pkg, Object el) {
+        String label = "";
+        if (el != null) {
+            try {
+                Object t = XposedHelpers.callMethod(el, "getText");
+                if (t != null) {
+                    label = String.valueOf(t);
+                }
+            } catch (Throwable ignored) {
+            }
+        }
+        if (label.trim().isEmpty()) {
+            try {
+                int dockId = idOf(act, "dock_navi_container");
+                View dock = dockId == 0 ? null
+                        : act.getWindow().getDecorView().findViewById(dockId);
+                if (dock != null) {
+                    Object map = XposedHelpers.getObjectField(dock, "elementMap");
+                    if (map instanceof java.util.Map) {
+                        Object dv = ((java.util.Map<?, ?>) map).get(pkg);
+                        if (dv != null) {
+                            Object tv = XposedHelpers.getObjectField(dv, "textView");
+                            if (tv instanceof android.widget.TextView) {
+                                label = String.valueOf(((android.widget.TextView) tv).getText());
+                            }
+                        }
+                    }
+                }
+            } catch (Throwable ignored) {
+            }
+        }
+        if (label.trim().isEmpty()) {
+            try {
+                android.content.pm.PackageManager pm = act.getPackageManager();
+                android.content.pm.ApplicationInfo ai = pm.getApplicationInfo(pkg, 0);
+                CharSequence cs = pm.getApplicationLabel(ai);
+                if (cs != null) {
+                    label = String.valueOf(cs);
+                }
+            } catch (Throwable ignored) {
+            }
+        }
+        return cleanDockLabel(label, pkg);
+    }
+
+    private static String cleanDockLabel(String label, String pkg) {
+        String s = label == null ? "" : label;
+        s = s.replace("|", "/").replace(";", ",").trim();
+        return s.isEmpty() ? pkg : s;
+    }
+
+    /**
+     * 快捷栏在「更多」（我的应用）页始终显示。
+     *
+     * <p>快捷栏（ExpandableDockView，id {@code dock_navi_container}）挂在学科页
+     * fragment 的布局里；切到「更多」tab 时整页被藏起来，快捷栏跟着消失。
+     * 这里在 MyAppFragment 显示时把快捷栏视图从原父级摘下来临时挂到窗口最顶层
+     * （按原位置贴底居中），离开「更多」页（fragmentHide / 学科页 onResume）再还回原位。
+     */
+    private static void hookDockInMyApp(ClassLoader cl) {
+        try {
+            Class<?> frag = XposedHelpers.findClassIfExists(
+                    "com.zuoyebang.iot.pad.launcher.mysubject.presentation.fragment"
+                            + ".MyAppFragment", cl);
+            if (frag == null) {
+                SafeHook.log("更多页快捷栏: 找不到 MyAppFragment");
+                return;
+            }
+            XposedHelpers.findAndHookMethod(frag, "fragmentShow", new SafeHook() {
+                @Override
+                protected void safeAfter(MethodHookParam param) {
+                    final Activity act = dockActivity(param.thisObject);
+                    if (act == null) {
+                        return;
+                    }
+                    try {
+                        Object v = XposedHelpers.callMethod(param.thisObject, "getView");
+                        if (v instanceof View) {
+                            sMyAppView = (View) v;
+                        }
+                        SafeHook.log("更多页快捷栏: fragmentShow getView="
+                                + (v == null ? "null" : v.getClass().getSimpleName())
+                                + " shown=" + (v instanceof View && ((View) v).isShown()));
+                    } catch (Throwable t) {
+                        SafeHook.log("更多页快捷栏: fragmentShow 取 view 失败 " + t);
+                    }
+                    if (!Config.sysBool(act, "se_dock_allapps", true)) {
+                        return;
+                    }
+                    attachDockToMyApp(act);
+                    // 首次进入时快捷栏可能还没完成测量，稍后再试一次（已挂上会直接返回）
+                    try {
+                        act.getWindow().getDecorView().postDelayed(new Runnable() {
+                            @Override
+                            public void run() {
+                                try {
+                                    attachDockToMyApp(act);
+                                } catch (Throwable ignored) {
+                                }
+                            }
+                        }, 400L);
+                    } catch (Throwable ignored) {
+                    }
+                }
+            });
+            XposedHelpers.findAndHookMethod(frag, "fragmentHide", new SafeHook() {
+                @Override
+                protected void safeAfter(MethodHookParam param) {
+                    // 「更多」内部翻页 / 切 tab 时也可能走到这里：延迟到布局稳定后，
+                    // 只有「更多」页真的滑出屏幕（回学科页 / 别的 tab）才把快捷栏还回去。
+                    SafeHook.log("更多页快捷栏: 触发点 fragmentHide");
+                    restoreIfLeft(dockActivity(param.thisObject));
+                }
+            });
+            // 回到学科页时兜底还原（tab 切换如果没走 MyAppFragment.fragmentHide）
+            Class<?> subject = XposedHelpers.findClassIfExists(
+                    "com.android.launcher3.mysubject.presentation.fragment"
+                            + ".MySubjectK12GroupFragment", cl);
+            if (subject != null) {
+                try {
+                    XposedHelpers.findAndHookMethod(subject, "onResume", new SafeHook() {
+                        @Override
+                        protected void safeAfter(MethodHookParam param) {
+                            SafeHook.log("更多页快捷栏: 触发点 学科页 onResume");
+                            restoreIfLeft(dockActivity(param.thisObject));
+                        }
+                    });
+                } catch (Throwable t) {
+                    SafeHook.log("更多页快捷栏: 学科页 onResume hook 失败 " + t);
+                }
+            }
+            SafeHook.log("更多页快捷栏常驻 hook 已挂上");
+        } catch (Throwable t) {
+            SafeHook.log("更多页快捷栏常驻 hook 失败: " + t);
+        }
+    }
+
+    private static void attachDockToMyApp(Activity act) {
+        try {
+            View decorView = act.getWindow().getDecorView();
+            if (!(decorView instanceof ViewGroup)) {
+                return;
+            }
+            ViewGroup decor = (ViewGroup) decorView;
+            if (sLeasedDock != null && sLeasedDock.getParent() == decor) {
+                sLeasedDock.setVisibility(View.VISIBLE);
+                return;
+            }
+            if (sLeasedDock != null) {
+                restoreLeasedDock();
+            }
+            int dockId = idOf(act, "dock_navi_container");
+            View dock = dockId == 0 ? null : decor.findViewById(dockId);
+            if (dock == null) {
+                SafeHook.log("更多页快捷栏: 找不到 dock 视图");
+                return;
+            }
+            ViewParent p = dock.getParent();
+            if (p == decor) {
+                return;
+            }
+            if (!(p instanceof ViewGroup)) {
+                return;
+            }
+            int w = dock.getWidth();
+            int h = dock.getHeight();
+            if (w <= 0 || h <= 0) {
+                SafeHook.log("更多页快捷栏: dock 尚未测量 " + w + "x" + h);
+                return;
+            }
+            ViewGroup parent = (ViewGroup) p;
+            int[] loc = new int[2];
+            int[] dloc = new int[2];
+            dock.getLocationOnScreen(loc);
+            decor.getLocationOnScreen(dloc);
+            int bottomMargin = decor.getHeight() - ((loc[1] - dloc[1]) + h);
+            if (bottomMargin < 0) {
+                bottomMargin = 0;
+            }
+            sLeasedDock = dock;
+            sLeasedDockParent = parent;
+            sLeasedDockIndex = parent.indexOfChild(dock);
+            sLeasedDockLp = dock.getLayoutParams();
+            parent.removeView(dock);
+            FrameLayout.LayoutParams flp = new FrameLayout.LayoutParams(
+                    w, h, Gravity.BOTTOM | Gravity.CENTER_HORIZONTAL);
+            flp.bottomMargin = bottomMargin;
+            decor.addView(dock, flp);
+            dock.setVisibility(View.VISIBLE);
+            SafeHook.log("更多页快捷栏: 已挪到顶层显示 bottomMargin=" + bottomMargin
+                    + " size=" + w + "x" + h);
+        } catch (Throwable t) {
+            SafeHook.log("更多页快捷栏: 显示失败 " + t);
+        }
+    }
+
+    /**
+     * 「更多」页是否仍在屏幕内（主页 ViewPager 当前页是不是「更多」）。
+     *
+     * <p>「更多」页里上下翻的其实是 Workspace 的多页（页码圆点在快捷栏上方），
+     * 翻页不移动 MyAppFragment 自己的根视图；只有离开「更多」回学科页/别的 tab 时，
+     * 根视图才会被 ViewPager 滑出屏幕。
+     */
+    private static boolean isMyAppOnScreen() {
+        View v = sMyAppView;
+        if (v == null) {
+            SafeHook.log("更多页快捷栏: 判定 off-screen (view=null)");
+            return false;
+        }
+        if (!v.isAttachedToWindow() || !v.isShown()) {
+            SafeHook.log("更多页快捷栏: 判定 off-screen (att=" + v.isAttachedToWindow()
+                    + " shown=" + v.isShown() + ")");
+            return false;
+        }
+        try {
+            int w = v.getWidth();
+            if (w <= 0) {
+                SafeHook.log("更多页快捷栏: 判定 off-screen (w=" + w + ")");
+                return false;
+            }
+            int[] loc = new int[2];
+            v.getLocationOnScreen(loc);
+            int sw = v.getResources().getDisplayMetrics().widthPixels;
+            boolean in = loc[0] > -w / 2 && loc[0] < sw - w / 2;
+            SafeHook.log("更多页快捷栏: 判定 " + (in ? "on-screen" : "off-screen")
+                    + " x=" + loc[0] + " w=" + w + " sw=" + sw);
+            return in;
+        } catch (Throwable t) {
+            return false;
+        }
+    }
+
+    /** 延迟到页面切换动画结束后检查：还在「更多」页就不还原，真离开了才把快捷栏还回原位。 */
+    private static void restoreIfLeft(final Activity act) {
+        if (sLeasedDock == null) {
+            return;
+        }
+        Activity a = act;
+        if (a == null) {
+            Context c = currentAppContext();
+            if (c instanceof Activity) {
+                a = (Activity) c;
+            }
+        }
+        if (a == null) {
+            restoreLeasedDock();
+            return;
+        }
+        try {
+            a.getWindow().getDecorView().postDelayed(new Runnable() {
+                @Override
+                public void run() {
+                    try {
+                        if (!isMyAppOnScreen()) {
+                            restoreLeasedDock();
+                        }
+                    } catch (Throwable ignored) {
+                    }
+                }
+            }, 350L);
+        } catch (Throwable t) {
+            restoreLeasedDock();
+        }
+    }
+
+    private static void restoreLeasedDock() {
+        View dock = sLeasedDock;
+        ViewGroup parent = sLeasedDockParent;
+        int index = sLeasedDockIndex;
+        ViewGroup.LayoutParams lp = sLeasedDockLp;
+        sLeasedDock = null;
+        sLeasedDockParent = null;
+        sLeasedDockIndex = -1;
+        sLeasedDockLp = null;
+        if (dock == null) {
+            return;
+        }
+        try {
+            ViewParent p = dock.getParent();
+            if (p instanceof ViewGroup) {
+                ((ViewGroup) p).removeView(dock);
+            }
+            if (parent != null && lp != null) {
+                if (index < 0 || index > parent.getChildCount()) {
+                    index = parent.getChildCount();
+                }
+                parent.addView(dock, index, lp);
+                SafeHook.log("更多页快捷栏: 已还回原位 index=" + index);
+            }
+        } catch (Throwable t) {
+            SafeHook.log("更多页快捷栏: 还回失败 " + t);
         }
     }
 

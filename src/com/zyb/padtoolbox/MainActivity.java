@@ -19,17 +19,26 @@
  */
 package com.zyb.padtoolbox;
 
+import android.animation.ObjectAnimator;
+import android.animation.ValueAnimator;
 import android.app.Activity;
 import android.app.AlertDialog;
 import android.content.DialogInterface;
 import android.content.Intent;
 import android.content.SharedPreferences;
+import android.content.res.ColorStateList;
 import android.graphics.drawable.Drawable;
 import android.graphics.drawable.GradientDrawable;
+import android.graphics.drawable.RippleDrawable;
 import android.os.Bundle;
+import android.view.MotionEvent;
 import android.view.View;
+import android.view.ViewGroup;
+import android.view.animation.DecelerateInterpolator;
+import android.view.animation.OvershootInterpolator;
 import android.widget.Button;
 import android.widget.CompoundButton;
+import android.widget.FrameLayout;
 import android.widget.HorizontalScrollView;
 import android.widget.ImageView;
 import android.widget.LinearLayout;
@@ -60,13 +69,15 @@ public class MainActivity extends Activity {
     /** 心跳视为「刚注入」的有效期。 */
     private static final long HB_FRESH = 5 * 60 * 1000L;
 
-    /** 页面底色（浅灰紫）与卡片白。 */
-    private static final int BG = 0xFFF4F6FB;
+    /** 页面底色（浅冷灰）与卡片白。 */
+    private static final int BG = 0xFFF3F5FA;
     private static final int CARD = 0xFFFFFFFF;
-    private static final int DIVIDER = 0xFFEEF0F6;
-    private static final int TEXT = 0xFF14161A;
-    private static final int SUB = 0xFF737783;
-    private static final int CHEVRON = 0xFFB9BEC7;
+    /** 卡片细描边：极淡的黑，让白卡片在亮壁纸/浅底上都有一条干净的轮廓。 */
+    private static final int CARD_STROKE = 0x10000000;
+    private static final int DIVIDER = 0xFFEFF1F7;
+    private static final int TEXT = 0xFF12151B;
+    private static final int SUB = 0xFF7A808C;
+    private static final int CHEVRON = 0xFFB6BCC7;
     /** 取不到系统动态色时的兜底主色（蓝）。 */
     private static final int FALLBACK_ACCENT = 0xFF2563EB;
 
@@ -94,6 +105,10 @@ public class MainActivity extends Activity {
     private final List<TextView> sidebarLabels = new ArrayList<>();
     /** 宽屏侧边栏当前选中的分类下标；-1 = 无（Intent 项不高亮）。 */
     private int sidebarSelected = -1;
+    /** 宽屏侧边栏分类列表的宿主（FrameLayout，用来叠放选中指示条）。 */
+    private FrameLayout navListHost;
+    /** 侧边栏选中项左侧的小指示条，切分类时滑动过去。 */
+    private View sidebarIndicator;
 
     /** 二级页内容构建器。 */
     private interface Page {
@@ -117,6 +132,7 @@ public class MainActivity extends Activity {
         if (useWideLayout()) {
             // 平板 / 宽窗口：左侧分类侧边栏常驻，右侧直接显示内容，不再点卡片进二级页
             buildWideShell();
+            fadeIn(getWindow().getDecorView());
             return;
         }
 
@@ -130,6 +146,7 @@ public class MainActivity extends Activity {
         scroll.addView(root, new ScrollView.LayoutParams(
                 ScrollView.LayoutParams.MATCH_PARENT, ScrollView.LayoutParams.WRAP_CONTENT));
         setContentView(scroll);
+        fadeIn(getWindow().getDecorView());
 
         showHome();
     }
@@ -174,6 +191,7 @@ public class MainActivity extends Activity {
         }
 
         buildActions();
+        animateIn(root);
     }
 
     private void showDetail(String title, Page page) {
@@ -210,6 +228,7 @@ public class MainActivity extends Activity {
         root.addView(bar, matchWc());
 
         page.build(root);
+        animateIn(root);
     }
 
     // ============================ 宽屏双栏（侧边栏） ============================
@@ -233,7 +252,7 @@ public class MainActivity extends Activity {
 
     /** 全部分类（窄屏卡片与宽屏侧边栏共用同一份数据）。 */
     private Category[] categories() {
-        return new Category[]{
+        Category[] base = new Category[]{
                 new Category("设置界面", "原生主页 · 单栏 · 透明背景 · 隐藏入口",
                         "ic_cat_settings", new Page() {
                             @Override
@@ -288,6 +307,18 @@ public class MainActivity extends Activity {
                             }
                         }, null),
         };
+        if (!Config.devUnlocked) {
+            return base;
+        }
+        Category[] all = java.util.Arrays.copyOf(base, base.length + 1);
+        all[base.length] = new Category("开发者选项", "隐藏页 · 重启桌面 · 清空快捷栏",
+                "ic_cat_settings", new Page() {
+                    @Override
+                    public void build(LinearLayout container) {
+                        buildDevPage(container);
+                    }
+                }, null);
+        return all;
     }
 
     /**
@@ -306,10 +337,12 @@ public class MainActivity extends Activity {
         LinearLayout sidebar = new LinearLayout(this);
         sidebar.setOrientation(LinearLayout.VERTICAL);
         GradientDrawable sbBg = new GradientDrawable();
-        sbBg.setCornerRadius(dp(20));
+        sbBg.setCornerRadius(dp(22));
         sbBg.setColor(CARD);
+        sbBg.setStroke(dp(1), CARD_STROKE);
         sidebar.setBackground(sbBg);
-        sidebar.setPadding(dp(10), dp(14), dp(10), dp(12));
+        sidebar.setElevation(dp(1.5f));
+        sidebar.setPadding(dp(10), dp(16), dp(10), dp(12));
         outer.addView(sidebar, new LinearLayout.LayoutParams(
                 dp(224), LinearLayout.LayoutParams.MATCH_PARENT));
 
@@ -344,11 +377,27 @@ public class MainActivity extends Activity {
         headTexts.addView(appVer);
         sidebar.addView(head);
 
-        // 分类条目
+        // 分类条目：包一层 FrameLayout 宿主，底部叠一条 3dp 的选中指示条，
+        // 切分类时指示条平滑滑到目标行（positionIndicator）
+        navListHost = new FrameLayout(this);
+        LinearLayout navList = new LinearLayout(this);
+        navList.setOrientation(LinearLayout.VERTICAL);
         Category[] cats = categories();
         for (int i = 0; i < cats.length; i++) {
-            sidebar.addView(sidebarItem(cats[i], i));
+            navList.addView(sidebarItem(cats[i], i));
         }
+        navListHost.addView(navList, new FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.WRAP_CONTENT));
+        sidebarIndicator = new View(this);
+        GradientDrawable indBg = new GradientDrawable();
+        indBg.setColor(accent);
+        indBg.setCornerRadius(dp(2));
+        sidebarIndicator.setBackground(indBg);
+        sidebarIndicator.setAlpha(0f);
+        FrameLayout.LayoutParams indLp = new FrameLayout.LayoutParams(dp(3), dp(18));
+        indLp.leftMargin = dp(3);
+        navListHost.addView(sidebarIndicator, indLp);
+        sidebar.addView(navListHost, matchWc());
 
         // 弹性空白 + 底部状态小卡
         sidebar.addView(new View(this),
@@ -369,7 +418,7 @@ public class MainActivity extends Activity {
         bar.setGravity(android.view.Gravity.CENTER_VERTICAL);
         bar.setPadding(dp(6), dp(2), 0, dp(10));
         contentTitle = new TextView(this);
-        contentTitle.setTextSize(21);
+        contentTitle.setTextSize(22);
         contentTitle.setTypeface(null, android.graphics.Typeface.BOLD);
         contentTitle.setTextColor(TEXT);
         bar.addView(contentTitle, new LinearLayout.LayoutParams(
@@ -398,7 +447,7 @@ public class MainActivity extends Activity {
         final LinearLayout item = new LinearLayout(this);
         item.setOrientation(LinearLayout.HORIZONTAL);
         item.setGravity(android.view.Gravity.CENTER_VERTICAL);
-        item.setPadding(dp(10), dp(10), dp(10), dp(10));
+        item.setPadding(dp(12), dp(11), dp(12), dp(11));
         item.setClickable(true);
         item.setFocusable(true);
 
@@ -449,17 +498,65 @@ public class MainActivity extends Activity {
         contentBody.removeAllViews();
         sSwitches.clear();
         cats[index].page.build(contentBody);
+        animateIn(contentBody);
+        positionIndicator(index, true);
 
         for (int i = 0; i < sidebarItems.size(); i++) {
             boolean sel = (i == index);
-            GradientDrawable bg = new GradientDrawable();
-            bg.setCornerRadius(dp(12));
-            bg.setColor(sel ? accentSoft : 0x00000000);
-            sidebarItems.get(i).setBackground(bg);
+            // 选中态和涟漪都画在同一个圆角底上：选中带 accentSoft 底色，
+            // 未选中透明，按下时统一出 accent 水波纹
+            GradientDrawable content = new GradientDrawable();
+            content.setCornerRadius(dp(14));
+            content.setColor(sel ? accentSoft : 0x00000000);
+            GradientDrawable mask = new GradientDrawable();
+            mask.setCornerRadius(dp(14));
+            mask.setColor(0xFFFFFFFF);
+            sidebarItems.get(i).setBackground(new RippleDrawable(
+                    ColorStateList.valueOf(alpha(accent, sel ? 46 : 70)), content, mask));
             TextView label = sidebarLabels.get(i);
             label.setTextColor(sel ? accentDeep : TEXT);
             label.setTypeface(null, sel
                     ? android.graphics.Typeface.BOLD : android.graphics.Typeface.NORMAL);
+        }
+    }
+
+    /**
+     * 把侧边栏选中指示条平滑移动到 {@code index} 那一行。
+     *
+     * <p>指示条是一个 3dp 宽的 accent 圆角竖条，叠在分类列表的 FrameLayout 里；
+     * 目标位置 = 行的 top + 垂直居中偏移。行还没完成布局时（首次进入）挂到
+     * 布局完成之后再做，不带动画。
+     */
+    private void positionIndicator(final int index, final boolean animate) {
+        if (sidebarIndicator == null || navListHost == null
+                || index < 0 || index >= sidebarItems.size()) {
+            return;
+        }
+        final View item = sidebarItems.get(index);
+        final View ind = sidebarIndicator;
+        Runnable place = new Runnable() {
+            @Override
+            public void run() {
+                if (item.getHeight() <= 0 || ind.getHeight() <= 0) {
+                    return;
+                }
+                int target = item.getTop() + (item.getHeight() - ind.getHeight()) / 2;
+                if (animate) {
+                    ind.animate().translationY(target).alpha(1f)
+                            .setDuration(220)
+                            .setInterpolator(new DecelerateInterpolator(1.6f))
+                            .start();
+                } else {
+                    ind.animate().cancel();
+                    ind.setTranslationY(target);
+                    ind.setAlpha(1f);
+                }
+            }
+        };
+        if (item.getHeight() > 0) {
+            place.run();
+        } else {
+            navListHost.post(place);
         }
     }
 
@@ -486,6 +583,9 @@ public class MainActivity extends Activity {
         dotBg.setCornerRadius(dp(5));
         dot.setBackground(dotBg);
         row.addView(dot, new LinearLayout.LayoutParams(dp(10), dp(10)));
+        if (active) {
+            pulse(dot);
+        }
 
         TextView t = new TextView(this);
         t.setText(active ? "模块运行中" : "模块未激活");
@@ -599,7 +699,7 @@ public class MainActivity extends Activity {
         return lp;
     }
 
-    /** 右上角那种小胶囊按钮：白底 + 细边框 + 主色字。 */
+    /** 右上角那种小胶囊按钮：白底 + 细边框 + 主色字，按下有水波纹和轻微缩放。 */
     private TextView quickPill(String text, View.OnClickListener listener) {
         TextView pill = new TextView(this);
         pill.setText(text);
@@ -609,12 +709,13 @@ public class MainActivity extends Activity {
         pill.setTextColor(accentDeep);
         pill.setGravity(android.view.Gravity.CENTER);
         GradientDrawable bg = new GradientDrawable();
-        bg.setCornerRadius(dp(13));
+        bg.setCornerRadius(dp(14));
         bg.setColor(CARD);
         bg.setStroke(dp(1), alpha(accent, 64));
-        pill.setBackground(bg);
+        pill.setBackground(ripple(bg, 14, alpha(accent, 70)));
         pill.setPadding(dp(13), dp(8), dp(13), dp(8));
         pill.setOnClickListener(listener);
+        pressScale(pill, 0.95f);
         return pill;
     }
 
@@ -702,7 +803,7 @@ public class MainActivity extends Activity {
         card.setOrientation(LinearLayout.VERTICAL);
         GradientDrawable bg = new GradientDrawable(
                 GradientDrawable.Orientation.TL_BR, new int[]{accentDeep, accentLight});
-        bg.setCornerRadius(dp(22));
+        bg.setCornerRadius(dp(26));
         card.setBackground(bg);
         card.setPadding(dp(20), dp(20), dp(20), dp(18));
 
@@ -753,8 +854,9 @@ public class MainActivity extends Activity {
         card.setOrientation(LinearLayout.VERTICAL);
         card.setPadding(dp(18), dp(16), dp(18), dp(16));
         GradientDrawable bg = new GradientDrawable();
-        bg.setCornerRadius(dp(20));
+        bg.setCornerRadius(dp(22));
         bg.setColor(active ? accentSoft : 0xFFFDECEC);
+        bg.setStroke(dp(1), CARD_STROKE);
         card.setBackground(bg);
 
         LinearLayout head = new LinearLayout(this);
@@ -767,6 +869,9 @@ public class MainActivity extends Activity {
         dotBg.setCornerRadius(dp(7));
         dot.setBackground(dotBg);
         head.addView(dot, new LinearLayout.LayoutParams(dp(14), dp(14)));
+        if (active) {
+            pulse(dot);
+        }
         TextView state = new TextView(this);
         state.setText(active ? "模块运行中" : "模块未激活");
         state.setTextSize(16);
@@ -967,6 +1072,30 @@ public class MainActivity extends Activity {
                 + "「抽屉背景显示系统壁纸」默认开，只影响抽屉；不透明度 0% 时壁纸完整显示。"));
 
         addDivider(card);
+        addSwitch(card, "快捷栏在「更多」页始终显示",
+                "作业帮学习桌面底部那排快捷栏（名师课 / 练习 / 金牌备考 …）只画在学科页上，"
+                        + "切到顶部「更多」（我的应用图标页）就消失了。打开后切到「更多」页时"
+                        + "快捷栏会临时挪到最上层继续显示，离开再放回原位。关掉保持原样。"
+                        + "改完要重启桌面进程生效",
+                Config.KEY_DOCK_ALLAPPS);
+        addDivider(card);
+        addSwitch(card, "快捷栏自定义",
+                "打开后可以关掉不想看的快捷栏项目、用 ↑↓ 调整先后顺序（在下面「快捷栏自定义」"
+                        + "里编辑）。关掉则恢复作业帮原生快捷栏。改完要重启桌面进程生效",
+                Config.KEY_DOCK_CUSTOM);
+        addDivider(card);
+        addActionRow(card, "快捷栏自定义（编辑）",
+                "打开后可以关掉不想看的快捷栏项目、用 ↑↓ 调整先后顺序（需要先打开过一次"
+                        + "作业帮桌面的「作业辅导」页，让模块记录下当前快捷栏有哪些项目）。"
+                        + "记得在上面的开关里启用「快捷栏自定义」才会生效",
+                new View.OnClickListener() {
+                    @Override
+                    public void onClick(View v) {
+                        startActivity(new Intent(MainActivity.this, DockEditActivity.class));
+                    }
+                });
+
+        addDivider(card);
         addSwitch(card, "桌面竖屏",
                 "作业帮把桌面焊死在横屏，而多任务就跑在桌面这个界面里 —— 所以要让多任务能竖着用，"
                         + "必须先让桌面能竖。打开后桌面跟着重力方向走；竖着进多任务就是竖版布局。"
@@ -1104,6 +1233,9 @@ public class MainActivity extends Activity {
                 + "改完要重启对应进程才生效。"));
     }
 
+    private int devTapCount;
+    private long devTapLast;
+
     private void buildAboutPage(LinearLayout container) {
         LinearLayout card = newCard();
         card.setPadding(dp(18), dp(18), dp(18), dp(18));
@@ -1115,11 +1247,123 @@ public class MainActivity extends Activity {
         name.setTypeface(null, android.graphics.Typeface.BOLD);
         name.setTextColor(TEXT);
         card.addView(name);
-        card.addView(creditLine("版本 " + BuildInfo.VERSION + " · LSPosed 模块"));
+        TextView ver = creditLine("版本 " + BuildInfo.VERSION + " · LSPosed 模块");
+        ver.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                onVersionTap();
+            }
+        });
+        card.addView(ver);
         card.addView(creditLine("作者 QQ：937856137"));
         card.addView(creditLine("由 WorkBuddy 协助完成"));
         card.addView(creditLine("开发者选项放行逻辑来自 QQ 84156360 的 Arashi"));
         card.addView(creditLine("本模块遵循 GPL-3.0 开源许可，源码随模块一起提供"));
+        card.addView(creditLine(Config.devUnlocked
+                ? "软件开发者选项已解锁：左侧栏「开发者选项」"
+                : "连点上面的版本号 5 次可解锁软件开发者选项"));
+    }
+
+    /** 「关于」页版本号连点 5 次解锁软件开发者选项（隐藏分类）。 */
+    private void onVersionTap() {
+        long now = android.os.SystemClock.uptimeMillis();
+        if (now - devTapLast > 2000L) {
+            devTapCount = 0;
+        }
+        devTapLast = now;
+        if (Config.devUnlocked) {
+            Toast.makeText(this, "软件开发者选项已解锁", Toast.LENGTH_SHORT).show();
+            return;
+        }
+        devTapCount++;
+        int left = 5 - devTapCount;
+        if (left > 0) {
+            Toast.makeText(this, "再点 " + left + " 次解锁软件开发者选项", Toast.LENGTH_SHORT).show();
+            return;
+        }
+        devTapCount = 0;
+        Config.devUnlocked = true;
+        prefs.edit().putBoolean(Config.KEY_DEV_UNLOCKED, true).apply();
+        Toast.makeText(this, "已解锁软件开发者选项", Toast.LENGTH_SHORT).show();
+        recreate();
+    }
+
+    /** 软件开发者选项（关于页连点版本号 5 次解锁的隐藏页）。 */
+    private void buildDevPage(LinearLayout container) {
+        LinearLayout card = newCard();
+        card.setPadding(dp(18), dp(18), dp(18), dp(18));
+        container.addView(card, matchWc());
+
+        TextView title = new TextView(this);
+        title.setText("软件开发者选项");
+        title.setTextSize(17);
+        title.setTypeface(null, android.graphics.Typeface.BOLD);
+        title.setTextColor(TEXT);
+        card.addView(title);
+        card.addView(creditLine("在「关于」页连点版本号 5 次解锁的隐藏页，放一些调试和重置工具。"));
+        card.addView(creditLine("模块版本：" + BuildInfo.VERSION));
+        card.addView(creditLine("设备：" + android.os.Build.MODEL + " / Android "
+                + android.os.Build.VERSION.RELEASE));
+
+        LinearLayout btns = new LinearLayout(this);
+        btns.setOrientation(LinearLayout.HORIZONTAL);
+        btns.setPadding(0, dp(12), 0, 0);
+        card.addView(btns);
+
+        Button restart = actionButton("重启桌面进程", true);
+        restart.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                String target = "com.android.launcher3";
+                try {
+                    if (getPackageManager().getPackageInfo("com.zyb.pad.launcher3", 0) != null) {
+                        target = "com.zyb.pad.launcher3";
+                    }
+                } catch (Throwable ignored) {
+                }
+                restartProcess(target, "桌面", null);
+            }
+        });
+        LinearLayout.LayoutParams lp1 = new LinearLayout.LayoutParams(
+                0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f);
+        lp1.rightMargin = dp(8);
+        btns.addView(restart, lp1);
+
+        Button clearDock = actionButton("清空快捷栏自定义", false);
+        clearDock.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                clearDockCustom();
+            }
+        });
+        btns.addView(clearDock, new LinearLayout.LayoutParams(
+                0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
+
+        container.addView(newHint("说明：清空快捷栏自定义会恢复原生快捷栏项目、顺序，"
+                + "并删掉手动添加的第三方应用（需要重启桌面进程生效）。"));
+    }
+
+    /** 清空快捷栏自定义的 prefs + Settings.System 镜像键。 */
+    private void clearDockCustom() {
+        prefs.edit().putString(Config.KEY_DOCK_ORDER, "")
+                .putString(Config.KEY_DOCK_HIDDEN, "")
+                .putString(Config.KEY_DOCK_EXTRA, "")
+                .putBoolean(Config.KEY_DOCK_CUSTOM, false).apply();
+        final String[] keys = {"se_dock_order", "se_dock_hidden", "se_dock_extra", "se_dock_custom"};
+        final String[] vals = {"", "", "", "0"};
+        new Thread(new Runnable() {
+            @Override
+            public void run() {
+                for (int i = 0; i < keys.length; i++) {
+                    try {
+                        Runtime.getRuntime().exec(new String[]{"su", "-c",
+                                "settings put system " + keys[i] + " '" + vals[i] + "'"}).waitFor();
+                    } catch (Throwable ignored) {
+                    }
+                }
+            }
+        }).start();
+        Toast.makeText(this, "已清空快捷栏自定义", Toast.LENGTH_SHORT).show();
     }
 
     // ============================ 卡片 / 行 ============================
@@ -1150,6 +1394,8 @@ public class MainActivity extends Activity {
         card.setPadding(dp(16), dp(16), dp(14), dp(16));
         card.setClickable(true);
         card.setFocusable(true);
+        card.setBackground(ripple(plainCard(22), 22, alpha(accent, 60)));
+        pressScale(card, 0.985f);
 
         ImageView icon = new ImageView(this);
         GradientDrawable iconBg = new GradientDrawable(
@@ -1234,6 +1480,7 @@ public class MainActivity extends Activity {
         });
         row.addView(toggle, new LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT));
+        row.setBackground(rippleTransparent(16));
 
         card.addView(row, new LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT));
@@ -1274,6 +1521,7 @@ public class MainActivity extends Activity {
         head.addView(valueView);
 
         SeekBar bar = new SeekBar(this);
+        tintSeekBar(bar);
         bar.setMax(100);
         bar.setProgress(init);
         bar.setPadding(dp(2), dp(6), dp(2), dp(6));
@@ -1341,6 +1589,7 @@ public class MainActivity extends Activity {
         head.addView(valueView);
 
         SeekBar bar = new SeekBar(this);
+        tintSeekBar(bar);
         bar.setMax(max - min);
         bar.setProgress(Math.max(0, Math.min(max - min, init - min)));
         bar.setPadding(dp(2), dp(6), dp(2), dp(6));
@@ -1413,6 +1662,7 @@ public class MainActivity extends Activity {
         head.addView(valueView);
 
         SeekBar bar = new SeekBar(this);
+        tintSeekBar(bar);
         bar.setMax(100 - 20);          // 0 → 20%, 80 → 100%
         bar.setProgress(Math.max(0, Math.min(80, init - 20)));
         bar.setPadding(dp(2), dp(6), dp(2), dp(6));
@@ -1457,6 +1707,49 @@ public class MainActivity extends Activity {
      * <p>不用两个 Switch 是因为「互斥」这件事用单选表达最直白——两个开关还能出现
      * 「都关」的状态，语义上说不通（分屏总得落在某一边）。
      */
+    /** 可点击的跳转行：标题 + 说明 + 右侧 ›，点击执行 click（用来打开子页面）。 */
+    private void addActionRow(LinearLayout card, String title, String desc,
+            final View.OnClickListener click) {
+        LinearLayout row = new LinearLayout(this);
+        row.setOrientation(LinearLayout.HORIZONTAL);
+        row.setGravity(android.view.Gravity.CENTER_VERTICAL);
+        row.setPadding(dp(18), dp(16), dp(18), dp(16));
+        row.setClickable(true);
+        row.setFocusable(true);
+
+        LinearLayout texts = new LinearLayout(this);
+        texts.setOrientation(LinearLayout.VERTICAL);
+        row.addView(texts, new LinearLayout.LayoutParams(
+                0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
+
+        TextView titleView = new TextView(this);
+        titleView.setText(title);
+        titleView.setTextSize(16);
+        titleView.setTextColor(TEXT);
+        texts.addView(titleView);
+
+        TextView descView = new TextView(this);
+        descView.setText(desc);
+        descView.setTextSize(12);
+        descView.setTextColor(SUB);
+        descView.setLineSpacing(dp(2), 1f);
+        descView.setPadding(0, dp(4), dp(10), 0);
+        texts.addView(descView);
+
+        TextView arrow = new TextView(this);
+        arrow.setText("›");
+        arrow.setTextSize(22);
+        arrow.setTextColor(SUB);
+        row.addView(arrow, new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT));
+
+        row.setOnClickListener(click);
+        row.setBackground(rippleTransparent(16));
+        card.addView(row, new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT));
+    }
+
     private void addChoiceRow(LinearLayout card, String title, String desc,
             final String key, final String[] labels, final int[] values, final int def) {
         LinearLayout row = new LinearLayout(this);
@@ -1520,6 +1813,7 @@ public class MainActivity extends Activity {
                         .show();
             }
         });
+        row.setBackground(rippleTransparent(16));
 
         card.addView(row, new LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT));
@@ -1585,12 +1879,23 @@ public class MainActivity extends Activity {
     private LinearLayout newCard() {
         LinearLayout card = new LinearLayout(this);
         card.setOrientation(LinearLayout.VERTICAL);
+        card.setBackground(plainCard(22));
+        card.setElevation(dp(2));
+        return card;
+    }
+
+    /**
+     * 一张白底圆角卡片的背景：圆角 + 细描边。
+     *
+     * <p>纯 elevation 的阴影在这台平板的浅色壁纸上几乎看不见，
+     * 加一条 6% 黑的描边后卡片轮廓才立得住，看起来干净不糊。
+     */
+    private GradientDrawable plainCard(float cornerDp) {
         GradientDrawable bg = new GradientDrawable();
         bg.setColor(CARD);
-        bg.setCornerRadius(dp(20));
-        card.setBackground(bg);
-        card.setElevation(dp(1.5f));
-        return card;
+        bg.setCornerRadius(dp(cornerDp));
+        bg.setStroke(dp(1), CARD_STROKE);
+        return bg;
     }
 
     private void addDivider(LinearLayout card) {
@@ -1641,13 +1946,121 @@ public class MainActivity extends Activity {
             bg.setColor(CARD);
             bg.setStroke(dp(1), mix(accent, CARD, 0.82f));
         }
-        button.setBackground(bg);
+        button.setBackground(ripple(bg, 16, primary ? 0x33FFFFFF : alpha(accent, 70)));
+        pressScale(button, 0.97f);
         return button;
     }
 
     private LinearLayout.LayoutParams matchWc() {
         return new LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+    }
+
+    // ============================ 视觉 / 动画工具 ============================
+
+    /**
+     * 给圆角内容包一层水波纹按压反馈。
+     *
+     * <p>RippleDrawable 必须配一个同形状的 mask 才有圆角波纹，否则波纹会
+     * 溢出圆角变成方角。
+     */
+    private RippleDrawable ripple(GradientDrawable content, float cornerDp, int tint) {
+        GradientDrawable mask = new GradientDrawable();
+        mask.setCornerRadius(dp(cornerDp));
+        mask.setColor(0xFFFFFFFF);
+        return new RippleDrawable(ColorStateList.valueOf(tint), content, mask);
+    }
+
+    /** 透明内容的水波纹（给卡片里的开关行 / 选择行用，按下时行内泛起主色）。 */
+    private RippleDrawable rippleTransparent(float cornerDp) {
+        GradientDrawable content = new GradientDrawable();
+        content.setCornerRadius(dp(cornerDp));
+        content.setColor(0x00000000);
+        return ripple(content, cornerDp, alpha(accent, 60));
+    }
+
+    /**
+     * 按压缩放反馈：按下轻微缩小，抬起弹回。
+     *
+     * <p>{@code onTouch} 返回 false 不消费事件，点击照常触发；
+     * scale 只改视觉，不影响布局。
+     */
+    private void pressScale(final View v, final float pressed) {
+        v.setOnTouchListener(new View.OnTouchListener() {
+            @Override
+            public boolean onTouch(View vv, MotionEvent ev) {
+                switch (ev.getActionMasked()) {
+                    case MotionEvent.ACTION_DOWN:
+                        vv.animate().scaleX(pressed).scaleY(pressed)
+                                .setDuration(80)
+                                .setInterpolator(new DecelerateInterpolator())
+                                .start();
+                        break;
+                    case MotionEvent.ACTION_UP:
+                    case MotionEvent.ACTION_CANCEL:
+                        vv.animate().scaleX(1f).scaleY(1f)
+                                .setDuration(180)
+                                .setInterpolator(new OvershootInterpolator(1.8f))
+                                .start();
+                        break;
+                }
+                return false;
+            }
+        });
+    }
+
+    /**
+     * 内容切换入场：容器里的子视图交错淡入 + 轻微上移。
+     *
+     * <p>只在切页/返回时调一次；子视图超过 8 个时后面的不再加延迟，
+     * 不然一长排开关要等好几秒才亮完。
+     */
+    private void animateIn(ViewGroup box) {
+        int n = box.getChildCount();
+        for (int i = 0; i < n; i++) {
+            View c = box.getChildAt(i);
+            c.setAlpha(0f);
+            c.setTranslationY(dp(12));
+            c.animate().alpha(1f).translationY(0f)
+                    .setDuration(230)
+                    .setStartDelay(24L * Math.min(i, 8))
+                    .setInterpolator(new DecelerateInterpolator(1.6f))
+                    .start();
+        }
+    }
+
+    /** 整个窗口的淡入（首次打开时用，避免内容一帧闪出来）。 */
+    private void fadeIn(View v) {
+        v.setAlpha(0f);
+        v.animate().alpha(1f).setDuration(200)
+                .setInterpolator(new DecelerateInterpolator())
+                .start();
+    }
+
+    /** 滑块染主题色：进度条、拖块和底槽一起，不然默认的灰绿和界面主色脱节。 */
+    private void tintSeekBar(SeekBar bar) {
+        bar.setProgressTintList(ColorStateList.valueOf(accent));
+        bar.setProgressBackgroundTintList(ColorStateList.valueOf(0xFFE4E8F0));
+        bar.setThumbTintList(ColorStateList.valueOf(accentDeep));
+    }
+
+    /**
+     * 「模块运行中」状态点的呼吸动画。
+     *
+     * <p>动画记在 view 的 tag 里；重复调用（比如刷新页面重建）会先取消旧的，
+     * 不会叠加出多个 animator。
+     */
+    private void pulse(View dot) {
+        ObjectAnimator old = (ObjectAnimator) dot.getTag();
+        if (old != null) {
+            old.cancel();
+        }
+        ObjectAnimator anim = ObjectAnimator.ofFloat(dot, View.ALPHA, 1f, 0.4f, 1f);
+        anim.setDuration(1800);
+        anim.setRepeatCount(ValueAnimator.INFINITE);
+        anim.setRepeatMode(ValueAnimator.REVERSE);
+        anim.start();
+        dot.setTag(anim);
     }
 
     // ============================ 状态小件 ============================
@@ -1735,6 +2148,7 @@ public class MainActivity extends Activity {
                 || Config.KEY_NAVBAR_TRANSPARENT.equals(key)
                 || Config.KEY_DEEP_RECOLOR.equals(key)
                 || Config.KEY_SCRIM_TRANSPARENT.equals(key)
+                || Config.KEY_DOCK_ALLAPPS.equals(key)
                 || Config.KEY_DRAWER_WALLPAPER.equals(key);
         boolean fromPrefs = prefs.contains(key) ? prefs.getBoolean(key, fallback) : fallback;
         String sysKey = Config.sysKeyOf(key);
@@ -1835,7 +2249,7 @@ public class MainActivity extends Activity {
         } catch (Throwable t) {
             accentLight = accent;
         }
-        accentSoft = mix(accent, CARD, 0.88f);
+        accentSoft = mix(accent, CARD, 0.86f);
     }
 
     private Drawable appIcon() {

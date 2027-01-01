@@ -78,6 +78,22 @@ public class ConfigProvider extends ContentProvider {
                     + StatusStore.sSettingsTs + " systemui=" + StatusStore.sSystemuiTs);
             return out;
         }
+        // 桌面进程（被 hook 的 launcher）把当前快捷栏项导出到这里，工具箱「快捷栏自定义」页据此列项目。
+        // 桌面进程没有 WRITE_SETTINGS，直接写 Settings.System 会失败，所以由本进程用 root 写镜像。
+        if ("putDockItems".equals(method)) {
+            String items = extras == null ? null : extras.getString("items");
+            if (items != null && !items.isEmpty()) {
+                final String safe = items.replace("'", "");
+                try {
+                    Process p = Runtime.getRuntime().exec(new String[]{
+                            "su", "-c", "settings put system " + Config.SYS_DOCK_ITEMS
+                                    + " '" + safe + "'"});
+                    p.waitFor();
+                } catch (Throwable ignored) {
+                }
+            }
+            return out;
+        }
         out.putBoolean(Config.KEY_TRANSPARENT, sp.getBoolean(Config.KEY_TRANSPARENT, false));
         out.putBoolean(Config.KEY_LIGHT, sp.getBoolean(Config.KEY_LIGHT, false));
         out.putBoolean(Config.KEY_DEEP_RECOLOR,
@@ -155,6 +171,14 @@ public class ConfigProvider extends ContentProvider {
                 sp.getBoolean(Config.KEY_BIG_CARD_TALL, false));
         out.putBoolean(Config.KEY_BIG_CARD_WIDE,
                 sp.getBoolean(Config.KEY_BIG_CARD_WIDE, false));
+        out.putBoolean(Config.KEY_DOCK_CUSTOM,
+                sp.getBoolean(Config.KEY_DOCK_CUSTOM, false));
+        out.putString(Config.KEY_DOCK_HIDDEN,
+                sp.getString(Config.KEY_DOCK_HIDDEN, ""));
+        out.putString(Config.KEY_DOCK_ORDER,
+                sp.getString(Config.KEY_DOCK_ORDER, ""));
+        out.putBoolean(Config.KEY_DOCK_ALLAPPS,
+                sp.getBoolean(Config.KEY_DOCK_ALLAPPS, true));
 
         // 快捷设置（QS 面板）的配置走一条 json，原因是 SystemUI 侧用的是另一套
         // QsConfig（字段名/默认值都不一样），直接塞 Boolean 会互相污染。

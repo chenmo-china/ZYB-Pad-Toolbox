@@ -8,6 +8,10 @@
 
     <queries>
         <package android:name="com.android.settings" />
+        <intent>
+            <action android:name="android.intent.action.MAIN" />
+            <category android:name="android.intent.category.LAUNCHER" />
+        </intent>
     </queries>
 
     <application
@@ -44,6 +48,11 @@
             android:exported="false"
             android:label="竖屏设置"
             android:theme="@style/Theme.NativeSettings" />
+
+        <activity
+            android:name=".DockEditActivity"
+            android:exported="false"
+            android:label="快捷栏自定义" />
 
         <provider
             android:name=".ConfigProvider"
