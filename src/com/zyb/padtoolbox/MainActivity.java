@@ -70,9 +70,9 @@ public class MainActivity extends Activity {
     private static final long HB_FRESH = 5 * 60 * 1000L;
 
     /** 亮色通透玻璃：白玻璃卡叠在虚化壁纸 + 白霜 scrim 上。 */
-    private static final int CARD = 0xB3FFFFFF;
-    private static final int CARD_STROKE = 0x14101820;
-    private static final int DIVIDER = 0x1F101820;
+    private static final int CARD = 0xC8FFFFFF;
+    private static final int CARD_STROKE = 0x1A000000;
+    private static final int DIVIDER = 0x24000000;
     private static final int TEXT = 0xFF1B2230;
     private static final int SUB = 0xFF667084;
     private static final int CHEVRON = 0x8C667084;
@@ -101,6 +101,7 @@ public class MainActivity extends Activity {
     /** 宽屏侧边栏的分类条目与其标题，选中态高亮用。 */
     private final List<View> sidebarItems = new ArrayList<>();
     private final List<TextView> sidebarLabels = new ArrayList<>();
+    private final List<View> sidebarIconChips = new ArrayList<>();
     /** 宽屏侧边栏当前选中的分类下标；-1 = 无（Intent 项不高亮）。 */
     private int sidebarSelected = -1;
     /** 宽屏侧边栏分类列表的宿主（FrameLayout，用来叠放选中指示条）。 */
@@ -336,11 +337,11 @@ public class MainActivity extends Activity {
         LinearLayout sidebar = new LinearLayout(this);
         sidebar.setOrientation(LinearLayout.VERTICAL);
         GradientDrawable sbBg = new GradientDrawable();
-        sbBg.setCornerRadius(dp(22));
-        sbBg.setColor(CARD);
-        sbBg.setStroke(dp(1), CARD_STROKE);
+        sbBg.setCornerRadius(dp(24));
+        sbBg.setColor(0xDDFFFFFF);
+        sbBg.setStroke(dp(1), 0x1A000000);
         sidebar.setBackground(sbBg);
-        sidebar.setElevation(dp(1.5f));
+        sidebar.setElevation(dp(3));
         sidebar.setPadding(dp(10), dp(16), dp(10), dp(12));
         outer.addView(sidebar, new LinearLayout.LayoutParams(
                 dp(224), LinearLayout.LayoutParams.MATCH_PARENT));
@@ -451,12 +452,16 @@ public class MainActivity extends Activity {
         item.setClickable(true);
         item.setFocusable(true);
 
+        // 图标放在 34dp 圆角胶囊里，选中时染主色，导航层级一眼分明
+        FrameLayout chip = new FrameLayout(this);
+        chip.setBackground(iconChipBg(false));
         ImageView icon = new ImageView(this);
         Drawable d = drawableByName(cat.icon);
         if (d != null) {
             icon.setImageDrawable(d);
         }
-        item.addView(icon, new LinearLayout.LayoutParams(dp(20), dp(20)));
+        chip.addView(icon, new FrameLayout.LayoutParams(dp(20), dp(20), android.view.Gravity.CENTER));
+        item.addView(chip, new LinearLayout.LayoutParams(dp(34), dp(34)));
 
         TextView label = new TextView(this);
         label.setText(cat.title);
@@ -481,6 +486,7 @@ public class MainActivity extends Activity {
 
         sidebarItems.add(item);
         sidebarLabels.add(label);
+        sidebarIconChips.add(chip);
         LinearLayout.LayoutParams lp = matchWc();
         lp.topMargin = dp(2);
         item.setLayoutParams(lp);
@@ -517,7 +523,18 @@ public class MainActivity extends Activity {
             label.setTextColor(sel ? accentDeep : TEXT);
             label.setTypeface(null, sel
                     ? android.graphics.Typeface.BOLD : android.graphics.Typeface.NORMAL);
+            if (i < sidebarIconChips.size()) {
+                sidebarIconChips.get(i).setBackground(iconChipBg(sel));
+            }
         }
+    }
+
+    /** 侧边栏分类图标的圆角底：未选中淡灰、选中主色 16% 透明。 */
+    private GradientDrawable iconChipBg(boolean selected) {
+        GradientDrawable bg = new GradientDrawable();
+        bg.setCornerRadius(dp(11));
+        bg.setColor(selected ? alpha(accent, 42) : 0x0D101820);
+        return bg;
     }
 
     /**
@@ -811,7 +828,7 @@ public class MainActivity extends Activity {
         title.setText(APP_NAME);
         title.setTextSize(24);
         title.setTypeface(null, android.graphics.Typeface.BOLD);
-        title.setTextColor(CARD);
+        title.setTextColor(0xFFFFFFFF);
         title.setGravity(android.view.Gravity.CENTER_VERTICAL);
         Drawable icon = appIcon();
         if (icon != null) {
@@ -1880,8 +1897,8 @@ public class MainActivity extends Activity {
         LinearLayout card = new LinearLayout(this);
         card.setOrientation(LinearLayout.VERTICAL);
         card.setBackground(plainCard(22));
-        // 玻璃卡片不叠阴影：半透明底 + 描边已经足够分层
-        card.setElevation(0);
+        // 淡投影 + 1dp 描边，玻璃卡片有悬浮层次但不脏
+        card.setElevation(dp(1.5f));
         return card;
     }
 

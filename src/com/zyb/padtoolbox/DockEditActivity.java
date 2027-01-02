@@ -65,9 +65,9 @@ import java.util.Set;
 public class DockEditActivity extends Activity {
 
     /** 亮色通透玻璃：白玻璃卡叠在虚化壁纸 + 白霜 scrim 上，和主界面同一套视觉。 */
-    private static final int CARD = 0xB3FFFFFF;
-    private static final int CARD_STROKE = 0x14101820;
-    private static final int DIVIDER = 0x1F101820;
+    private static final int CARD = 0xC8FFFFFF;
+    private static final int CARD_STROKE = 0x1A000000;
+    private static final int DIVIDER = 0x24000000;
     private static final int TEXT = 0xFF1B2230;
     private static final int SUB = 0xFF667084;
     /** 取不到系统动态色时的兜底主色（深蓝，亮色玻璃上够沉稳）。 */
@@ -731,7 +731,7 @@ public class DockEditActivity extends Activity {
         c.setOrientation(LinearLayout.VERTICAL);
         c.setBackground(plainCard(18));
         // 玻璃卡片不叠阴影：半透明底 + 描边已经足够分层
-        c.setElevation(0);
+        c.setElevation(dp(1.5f));
         return c;
     }
 
