@@ -129,20 +129,13 @@ public class MainActivity extends Activity {
                 View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR
                         | View.SYSTEM_UI_FLAG_LIGHT_NAVIGATION_BAR);
 
-        if (useWideLayout()) {
-            // 平板 / 宽窗口：左侧分类侧边栏常驻，右侧直接显示内容，不再点卡片进二级页
-            buildWideShell();
-            fadeIn(getWindow().getDecorView());
-            return;
-        }
-
-        // 窄窗口（浮动窗口等）：退回「一级分类卡片 → 二级页」的单栏导航
+        // 统一「图标网格首页 → 二级页」导航：平板 4 列、窄窗自动降列
         scroll = new ScrollView(this);
         scroll.setBackground(GlassTheme.background(this));
         scroll.setFillViewport(true);
         root = new LinearLayout(this);
         root.setOrientation(LinearLayout.VERTICAL);
-        root.setPadding(dp(16), dp(16), dp(16), dp(24));
+        root.setPadding(dp(18), dp(14), dp(18), dp(24));
         scroll.addView(root, new ScrollView.LayoutParams(
                 ScrollView.LayoutParams.MATCH_PARENT, ScrollView.LayoutParams.WRAP_CONTENT));
         setContentView(scroll);
@@ -181,14 +174,14 @@ public class MainActivity extends Activity {
         buildHeader();
         buildStatusCard();
 
-        // 分类列表（与宽屏侧边栏共用同一份数据，见 categories()）
+        // 图标网格首页：每列至少 210dp，最多 4 列，点选进二级页
+        CardGrid grid = new CardGrid(this, 4, 210, 12, false);
         for (Category cat : categories()) {
-            if (cat.page != null) {
-                addFolder(cat.title, cat.desc, cat.icon, cat.page);
-            } else {
-                addFolder(cat.title, cat.desc, cat.icon, cat.intent);
-            }
+            grid.addView(homeTile(cat));
         }
+        LinearLayout.LayoutParams gridLp = matchWc();
+        gridLp.topMargin = dp(12);
+        root.addView(grid, gridLp);
 
         buildActions();
         animateIn(root);
@@ -948,7 +941,7 @@ public class MainActivity extends Activity {
     // ============================ 各分类内容 ============================
 
     private void buildSettingsPage(LinearLayout container) {
-        LinearLayout card = newCard();
+        CardGrid card = newCard();
         container.addView(card, matchWc());
         addSwitch(card, "设置主页用原生列表",
                 "开：主页换成原生单栏列表（网络和互联网 / 应用 / 通知…），"
@@ -988,7 +981,7 @@ public class MainActivity extends Activity {
     }
 
     private void buildLockPage(LinearLayout container) {
-        LinearLayout card = newCard();
+        CardGrid card = newCard();
         container.addView(card, matchWc());
         addSwitch(card, "隐藏锁屏状态栏",
                 "隐藏锁屏顶部的时间、电池、信号那一行", Config.KEY_LOCK_STATUSBAR);
@@ -1013,7 +1006,7 @@ public class MainActivity extends Activity {
     }
 
     private void buildQsPage(LinearLayout container) {
-        LinearLayout card = newCard();
+        CardGrid card = newCard();
         container.addView(card, matchWc());
         addSwitch(card, "隐藏分页圆点",
                 "下拉面板磁贴下方那排小圆点不再显示，翻页仍可左右滑动", Config.KEY_QS_HIDE_DOTS);
@@ -1031,7 +1024,7 @@ public class MainActivity extends Activity {
     }
 
     private void buildLauncherPage(LinearLayout container) {
-        LinearLayout card = newCard();
+        CardGrid card = newCard();
         container.addView(card, matchWc());
         addSwitch(card, "原生多任务",
                 "把多任务底部换成 LineageOS 的样式：屏幕截图 / 全部清除 / 拆分三个文字按钮居中一排，"
@@ -1169,7 +1162,7 @@ public class MainActivity extends Activity {
 
     /** 窗口页：自由窗口。 */
     private void buildWindowPage(LinearLayout container) {
-        LinearLayout card = newCard();
+        CardGrid card = newCard();
         card.setPadding(dp(18), dp(18), dp(18), dp(18));
         container.addView(card, matchWc());
 
@@ -1216,7 +1209,7 @@ public class MainActivity extends Activity {
 
     /** 动画加速页：三个开关 + 一个倍率。 */
     private void buildAnimPage(LinearLayout container) {
-        LinearLayout card = newCard();
+        CardGrid card = newCard();
         card.setPadding(dp(18), dp(18), dp(18), dp(18));
         container.addView(card, matchWc());
 
@@ -1254,7 +1247,7 @@ public class MainActivity extends Activity {
     private long devTapLast;
 
     private void buildAboutPage(LinearLayout container) {
-        LinearLayout card = newCard();
+        LinearLayout card = newLinearCard();
         card.setPadding(dp(18), dp(18), dp(18), dp(18));
         container.addView(card, matchWc());
 
@@ -1307,7 +1300,7 @@ public class MainActivity extends Activity {
 
     /** 软件开发者选项（关于页连点版本号 5 次解锁的隐藏页）。 */
     private void buildDevPage(LinearLayout container) {
-        LinearLayout card = newCard();
+        LinearLayout card = newLinearCard();
         card.setPadding(dp(18), dp(18), dp(18), dp(18));
         container.addView(card, matchWc());
 
@@ -1385,83 +1378,68 @@ public class MainActivity extends Activity {
 
     // ============================ 卡片 / 行 ============================
 
-    private void addFolder(String title, String desc, String iconName, final Page page) {
-        addFolder(title, desc, iconName, new View.OnClickListener() {
-            @Override
-            public void onClick(View v) {
-                showDetail(title, page);
-            }
-        });
-    }
+    /**
+     * 首页图标网格里的一块分类磁贴：上方渐变图标 + 标题 + 一行摘要，
+     * 竖版大卡片，四列铺满宽屏，点按有涟漪与回弹。
+     */
+    private View homeTile(final Category cat) {
+        LinearLayout tile = new LinearLayout(this);
+        tile.setOrientation(LinearLayout.VERTICAL);
+        tile.setPadding(dp(16), dp(16), dp(16), dp(16));
+        tile.setClickable(true);
+        tile.setFocusable(true);
+        tile.setBackground(ripple(plainCard(22), 22, alpha(accent, 55)));
+        tile.setElevation(dp(1.5f));
+        pressScale(tile, 0.97f);
 
-    private void addFolder(String title, String desc, String iconName, final Intent intent) {
-        addFolder(title, desc, iconName, new View.OnClickListener() {
-            @Override
-            public void onClick(View v) {
-                startActivity(intent);
-            }
-        });
-    }
-
-    private void addFolder(String title, String desc, String iconName,
-            View.OnClickListener click) {
-        LinearLayout card = newCard();
-        card.setOrientation(LinearLayout.HORIZONTAL);
-        card.setGravity(android.view.Gravity.CENTER_VERTICAL);
-        card.setPadding(dp(16), dp(16), dp(14), dp(16));
-        card.setClickable(true);
-        card.setFocusable(true);
-        card.setBackground(ripple(plainCard(22), 22, alpha(accent, 60)));
-        pressScale(card, 0.985f);
-
-        ImageView icon = new ImageView(this);
+        FrameLayout chip = new FrameLayout(this);
         GradientDrawable iconBg = new GradientDrawable(
                 GradientDrawable.Orientation.TL_BR, new int[]{accentDeep, accentLight});
-        iconBg.setCornerRadius(dp(13));
-        icon.setBackground(iconBg);
-        icon.setPadding(dp(10), dp(10), dp(10), dp(10));
-        Drawable d = drawableByName(iconName);
+        iconBg.setCornerRadius(dp(16));
+        chip.setBackground(iconBg);
+        Drawable d = drawableByName(cat.icon);
         if (d != null) {
+            ImageView icon = new ImageView(this);
             icon.setImageDrawable(d);
+            chip.addView(icon, new FrameLayout.LayoutParams(dp(28), dp(28),
+                    android.view.Gravity.CENTER));
         }
-        card.addView(icon, new LinearLayout.LayoutParams(dp(44), dp(44)));
-
-        LinearLayout texts = new LinearLayout(this);
-        texts.setOrientation(LinearLayout.VERTICAL);
-        LinearLayout.LayoutParams textsLp =
-                new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f);
-        textsLp.leftMargin = dp(14);
-        card.addView(texts, textsLp);
+        tile.addView(chip, new LinearLayout.LayoutParams(dp(52), dp(52)));
 
         TextView titleView = new TextView(this);
-        titleView.setText(title);
+        titleView.setText(cat.title);
         titleView.setTextSize(16);
         titleView.setTypeface(null, android.graphics.Typeface.BOLD);
         titleView.setTextColor(TEXT);
-        texts.addView(titleView);
+        LinearLayout.LayoutParams tLp = matchWc();
+        tLp.topMargin = dp(14);
+        tile.addView(titleView, tLp);
 
         TextView descView = new TextView(this);
-        descView.setText(desc);
+        descView.setText(cat.desc);
         descView.setTextSize(12);
         descView.setTextColor(SUB);
         descView.setLineSpacing(dp(2), 1f);
-        descView.setPadding(0, dp(4), dp(8), 0);
-        texts.addView(descView);
+        descView.setMaxLines(2);
+        descView.setEllipsize(android.text.TextUtils.TruncateAt.END);
+        LinearLayout.LayoutParams dLp = matchWc();
+        dLp.topMargin = dp(4);
+        tile.addView(descView, dLp);
 
-        TextView arrow = new TextView(this);
-        arrow.setText("›");
-        arrow.setTextSize(22);
-        arrow.setTextColor(CHEVRON);
-        arrow.setGravity(android.view.Gravity.CENTER);
-        card.addView(arrow, new LinearLayout.LayoutParams(dp(20), dp(20)));
-
-        card.setOnClickListener(click);
-        LinearLayout.LayoutParams lp = matchWc();
-        lp.topMargin = dp(10);
-        root.addView(card, lp);
+        tile.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                if (cat.intent != null) {
+                    startActivity(cat.intent);
+                } else if (cat.page != null) {
+                    showDetail(cat.title, cat.page);
+                }
+            }
+        });
+        return tile;
     }
 
-    private Switch addSwitch(LinearLayout card, String title, String desc, String key) {
+    private Switch addSwitch(CardGrid card, String title, String desc, String key) {
         LinearLayout row = new LinearLayout(this);
         row.setOrientation(LinearLayout.HORIZONTAL);
         row.setGravity(android.view.Gravity.CENTER_VERTICAL);
@@ -1510,7 +1488,7 @@ public class MainActivity extends Activity {
      * <p>和 {@link #addPercentRow} 的区别是下限是 0 而不是 20——全透明必须可选。
      * 拖动过程只更新文字，松手才写 prefs + 镜像。
      */
-    private void addScrimOpacityRow(LinearLayout card) {
+    private void addScrimOpacityRow(CardGrid card) {
         final String key = Config.KEY_SCRIM_OPACITY;
         final int init = Math.max(0, Math.min(100, currentInt(key, 0)));
 
@@ -1578,7 +1556,7 @@ public class MainActivity extends Activity {
      * <p>与 {@link #addPercentRow} 类似但上下限可配（图标大小 60%~120%），
      * 拖动只更新文字，松手才写 prefs + 系统镜像键。
      */
-    private void addScaleRow(LinearLayout card, String title, final String key,
+    private void addScaleRow(CardGrid card, String title, final String key,
             int fallback, final int min, final int max) {
         final int init = Math.max(min, Math.min(max, currentInt(key, fallback)));
 
@@ -1649,7 +1627,7 @@ public class MainActivity extends Activity {
      * <p>拖动过程中只更新文字，松手（{@code onStopTrackingTouch}）才落盘，
      * 否则拖一次会往 Settings 写几十次，每次都走 binder。
      */
-    private void addPercentRow(LinearLayout card, String title, final String key,
+    private void addPercentRow(CardGrid card, String title, final String key,
             int fallback, final int def) {
         // 镜像键里可能存着越界值（手 adb 改坏过），显示和滑块都要夹到 20~100，
         // 否则标题显示 150% 而滑块拉到头，看着像坏了
@@ -1725,7 +1703,7 @@ public class MainActivity extends Activity {
      * 「都关」的状态，语义上说不通（分屏总得落在某一边）。
      */
     /** 可点击的跳转行：标题 + 说明 + 右侧 ›，点击执行 click（用来打开子页面）。 */
-    private void addActionRow(LinearLayout card, String title, String desc,
+    private void addActionRow(CardGrid card, String title, String desc,
             final View.OnClickListener click) {
         LinearLayout row = new LinearLayout(this);
         row.setOrientation(LinearLayout.HORIZONTAL);
@@ -1767,7 +1745,7 @@ public class MainActivity extends Activity {
                 LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT));
     }
 
-    private void addChoiceRow(LinearLayout card, String title, String desc,
+    private void addChoiceRow(CardGrid card, String title, String desc,
             final String key, final String[] labels, final int[] values, final int def) {
         LinearLayout row = new LinearLayout(this);
         row.setOrientation(LinearLayout.HORIZONTAL);
@@ -1893,11 +1871,16 @@ public class MainActivity extends Activity {
         }).start();
     }
 
-    private LinearLayout newCard() {
+    /** 二级页的两列自适应网格：每一行的背景与涟漪由 CardGrid 统一装饰。 */
+    private CardGrid newCard() {
+        return new CardGrid(this, 2, 520, 10, true);
+    }
+
+    /** 关于 / 开发者页是文字信息流，保持单列玻璃卡。 */
+    private LinearLayout newLinearCard() {
         LinearLayout card = new LinearLayout(this);
         card.setOrientation(LinearLayout.VERTICAL);
         card.setBackground(plainCard(22));
-        // 淡投影 + 1dp 描边，玻璃卡片有悬浮层次但不脏
         card.setElevation(dp(1.5f));
         return card;
     }
@@ -1916,14 +1899,8 @@ public class MainActivity extends Activity {
         return bg;
     }
 
-    private void addDivider(LinearLayout card) {
-        View divider = new View(this);
-        divider.setBackgroundColor(DIVIDER);
-        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT, Math.max(1, dp(0.7f)));
-        lp.leftMargin = dp(18);
-        lp.rightMargin = dp(18);
-        card.addView(divider, lp);
+    /** 网格里各设置项已是独立玻璃卡，靠间距分层，不再需要行间分隔线。 */
+    private void addDivider(CardGrid card) {
     }
 
     private TextView newHint(String text) {
@@ -2034,16 +2011,32 @@ public class MainActivity extends Activity {
      * 不然一长排开关要等好几秒才亮完。
      */
     private void animateIn(ViewGroup box) {
+        int stagger = 0;
         int n = box.getChildCount();
         for (int i = 0; i < n; i++) {
             View c = box.getChildAt(i);
-            c.setAlpha(0f);
-            c.setTranslationY(dp(12));
-            c.animate().alpha(1f).translationY(0f)
-                    .setDuration(230)
-                    .setStartDelay(24L * Math.min(i, 8))
-                    .setInterpolator(new DecelerateInterpolator(1.6f))
-                    .start();
+            if (c instanceof CardGrid) {
+                // 网格里每张卡片逐块浮现，视觉上像铺开而不是整片闪出
+                CardGrid grid = (CardGrid) c;
+                for (int j = 0; j < grid.getChildCount(); j++) {
+                    View cell = grid.getChildAt(j);
+                    cell.setAlpha(0f);
+                    cell.setTranslationY(dp(10));
+                    cell.animate().alpha(1f).translationY(0f)
+                            .setDuration(220)
+                            .setStartDelay(24L * Math.min(stagger++, 8))
+                            .setInterpolator(new DecelerateInterpolator(1.6f))
+                            .start();
+                }
+            } else {
+                c.setAlpha(0f);
+                c.setTranslationY(dp(12));
+                c.animate().alpha(1f).translationY(0f)
+                        .setDuration(230)
+                        .setStartDelay(24L * Math.min(stagger++, 8))
+                        .setInterpolator(new DecelerateInterpolator(1.6f))
+                        .start();
+            }
         }
     }
 
