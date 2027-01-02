@@ -64,20 +64,20 @@ import java.util.List;
 public class MainActivity extends Activity {
 
     /** 应用显示名，和 res/values/strings.xml 的 app_name 保持一致。 */
-    private static final String APP_NAME = "玩机工具箱 Pro";
+    private static final String APP_NAME = "AeroPad";
 
     /** 心跳视为「刚注入」的有效期。 */
     private static final long HB_FRESH = 5 * 60 * 1000L;
 
-    /** 毛玻璃深色玻璃卡（半透明白），叠在虚化壁纸 + 深色 scrim 上。 */
-    private static final int CARD = 0x2EFFFFFF;
-    private static final int CARD_STROKE = 0x36FFFFFF;
-    private static final int DIVIDER = 0x26FFFFFF;
-    private static final int TEXT = 0xFFF2F6FC;
-    private static final int SUB = 0xFFA7B3C6;
-    private static final int CHEVRON = 0x8FFFFFFF;
-    /** 取不到系统动态色时的兜底主色（亮蓝，深色玻璃上够醒目）。 */
-    private static final int FALLBACK_ACCENT = 0xFF5B9BFF;
+    /** 亮色通透玻璃：白玻璃卡叠在虚化壁纸 + 白霜 scrim 上。 */
+    private static final int CARD = 0xB3FFFFFF;
+    private static final int CARD_STROKE = 0x14101820;
+    private static final int DIVIDER = 0x1F101820;
+    private static final int TEXT = 0xFF1B2230;
+    private static final int SUB = 0xFF667084;
+    private static final int CHEVRON = 0x8C667084;
+    /** 取不到系统动态色时的兜底主色（深蓝，亮色玻璃上够沉稳）。 */
+    private static final int FALLBACK_ACCENT = 0xFF2563EB;
 
     private SharedPreferences prefs;
     private ScrollView scroll;
@@ -121,9 +121,12 @@ public class MainActivity extends Activity {
         StatusStore.load(this);
         resolveColors();
 
-        // 玻璃风格：状态栏/导航栏半透明压暗，图标白色（不加深色文字 flag）
-        getWindow().setStatusBarColor(0x59000000);
-        getWindow().setNavigationBarColor(0x59000000);
+        // 亮色玻璃：状态栏/导航栏半透明白，深色图标
+        getWindow().setStatusBarColor(0x66FFFFFF);
+        getWindow().setNavigationBarColor(0x66FFFFFF);
+        getWindow().getDecorView().setSystemUiVisibility(
+                View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR
+                        | View.SYSTEM_UI_FLAG_LIGHT_NAVIGATION_BAR);
 
         if (useWideLayout()) {
             // 平板 / 宽窗口：左侧分类侧边栏常驻，右侧直接显示内容，不再点卡片进二级页
@@ -414,7 +417,7 @@ public class MainActivity extends Activity {
         bar.setGravity(android.view.Gravity.CENTER_VERTICAL);
         bar.setPadding(dp(6), dp(2), 0, dp(10));
         contentTitle = new TextView(this);
-        contentTitle.setTextSize(22);
+        contentTitle.setTextSize(26);
         contentTitle.setTypeface(null, android.graphics.Typeface.BOLD);
         contentTitle.setTextColor(TEXT);
         bar.addView(contentTitle, new LinearLayout.LayoutParams(
@@ -571,7 +574,7 @@ public class MainActivity extends Activity {
         row.setPadding(dp(10), dp(10), dp(10), dp(6));
         GradientDrawable bg = new GradientDrawable();
         bg.setCornerRadius(dp(12));
-        bg.setColor(active ? accentSoft : 0x35F87171);
+        bg.setColor(active ? accentSoft : 0x1AEF4444);
         row.setBackground(bg);
 
         View dot = new View(this);
@@ -852,7 +855,7 @@ public class MainActivity extends Activity {
         card.setPadding(dp(18), dp(16), dp(18), dp(16));
         GradientDrawable bg = new GradientDrawable();
         bg.setCornerRadius(dp(22));
-        bg.setColor(active ? accentSoft : 0x35F87171);
+        bg.setColor(active ? accentSoft : 0x1AEF4444);
         bg.setStroke(dp(1), CARD_STROKE);
         card.setBackground(bg);
 
@@ -1932,7 +1935,7 @@ public class MainActivity extends Activity {
         button.setAllCaps(false);
         button.setTextSize(15);
         button.setTypeface(null, android.graphics.Typeface.BOLD);
-        button.setTextColor(primary ? 0xFFFFFFFF : accentLight);
+        button.setTextColor(primary ? 0xFFFFFFFF : accentDeep);
         button.setStateListAnimator(null);
         GradientDrawable bg = new GradientDrawable();
         bg.setCornerRadius(dp(16));
@@ -1942,7 +1945,7 @@ public class MainActivity extends Activity {
             button.setElevation(dp(3));
         } else {
             bg.setColor(CARD);
-            bg.setStroke(dp(1), alpha(accentLight, 130));
+            bg.setStroke(dp(1), mix(accent, 0xFFFFFFFF, 0.72f));
         }
         button.setBackground(ripple(bg, 16, primary ? 0x33FFFFFF : alpha(accent, 70)));
         pressScale(button, 0.97f);
@@ -2230,15 +2233,15 @@ public class MainActivity extends Activity {
 
     // ============================ 工具 ============================
 
-    /** 取系统的 Material You 主色；深色玻璃上要用亮色档（200/100），文字才读得清。 */
+    /** 取系统的 Material You 主色；亮色玻璃上用常规深浅档（600/800），文字才够沉稳。 */
     private void resolveColors() {
         try {
-            accent = getColor(android.R.color.system_accent1_200);
+            accent = getColor(android.R.color.system_accent1_600);
         } catch (Throwable t) {
             accent = FALLBACK_ACCENT;
         }
         try {
-            accentDeep = getColor(android.R.color.system_accent1_100);
+            accentDeep = getColor(android.R.color.system_accent1_800);
         } catch (Throwable t) {
             accentDeep = accent;
         }
@@ -2247,8 +2250,8 @@ public class MainActivity extends Activity {
         } catch (Throwable t) {
             accentLight = accent;
         }
-        // 选中/激活底色：白色玻璃高亮，不跟主色走（跟主色走会在深色壁纸上发闷）
-        accentSoft = 0x3AFFFFFF;
+        // 选中/激活底色：主色 11% 透明底，亮色玻璃上清新不闷
+        accentSoft = alpha(accent, 30);
     }
 
     private Drawable appIcon() {

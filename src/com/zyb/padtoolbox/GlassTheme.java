@@ -12,8 +12,9 @@ import android.graphics.drawable.GradientDrawable;
 import android.graphics.drawable.LayerDrawable;
 
 /**
- * 毛玻璃背景：取当前壁纸，两级缩小再放大得到低成本的「磨砂模糊」，
- * 上面叠一层深色渐变 scrim，保证任何壁纸上浅色文字都可读。
+ * 亮色毛玻璃背景：取当前壁纸，两级缩小再放大得到低成本的「磨砂模糊」，
+ * 上面叠一层偏白的霜玻璃 scrim——壁纸的色块和构图透出来，但整体干净明亮，
+ * 深色文字在任何壁纸上都可读。
  *
  * <p>不用 RenderEffect / FLAG_BLUR_BEHIND：MTK 老机器对窗口模糊支持参差，
  * 位图缩放这条路全版本可用且开销一次性。
@@ -23,7 +24,7 @@ final class GlassTheme {
     private GlassTheme() {
     }
 
-    /** 页面背景：虚化壁纸 + scrim；取不到壁纸时退回深色渐变。 */
+    /** 页面背景：虚化壁纸 + 白霜 scrim；取不到壁纸时退回亮色渐变。 */
     static Drawable background(Context ctx) {
         Drawable blurred = null;
         try {
@@ -35,10 +36,10 @@ final class GlassTheme {
         }
         if (blurred == null) {
             return new GradientDrawable(GradientDrawable.Orientation.TL_BR,
-                    new int[]{0xFF1A2233, 0xFF0F141F});
+                    new int[]{0xFFEAF1FB, 0xFFF8FAFF});
         }
         GradientDrawable scrim = new GradientDrawable(GradientDrawable.Orientation.TOP_BOTTOM,
-                new int[]{0x5C0D1420, 0x99121A28});
+                new int[]{0x8CFFFFFF, 0xD9FFFFFF});
         return new LayerDrawable(new Drawable[]{blurred, scrim});
     }
 
